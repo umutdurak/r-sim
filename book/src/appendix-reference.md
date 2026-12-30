@@ -48,7 +48,7 @@ Scenario Options:
 | `Custom` | `name` | — |
 | `Fmu` | `name`, `path` | — |
 | `Gpio` | `name`, `pins` | — |
-| `Serial` | `name`, `port`, `baud_rate` | `signals`, `read_signals` |
+| `Serial` | `name`, `port`, `baud_rate` | `signals`, `read_signals`, `solicited`, `read_timeout_ms` |
 | `Udp` | `name`, `local_addr`, `remote_addr` | — |
 | `Analog` | `name`, `channels`, `is_input` | `sampling_rate_hz` |
 | `ModbusTcp` | `name`, `ip_address`, `port` | — |

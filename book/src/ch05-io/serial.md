@@ -20,8 +20,32 @@ read_signals = ["elevator_deg", "throttle", "mode"]
 | `baud_rate` | The rate in bits per second: 9600, 115200, 921600 |
 | `signals` | The signals that the task writes, in the order of the frame |
 | `read_signals` | The signals that the task reads, in the order of the frame. Empty means "the same as `signals`", which is a symmetric link |
+| `solicited` | `false` (the default) writes a frame in every step; `true` writes only in a step that heard the target, and that step answers at once |
+| `read_timeout_ms` | How long a step may wait for bytes; `0` reads what the line holds and returns, which is what a solicited link wants |
 
 A task that names no signal writes nothing and reads nothing, and it does not open its port: a plant that only simulates needs no device, and a missing device must not stop it.
+
+## A link that answers instead of broadcasting
+
+A broadcast link writes a frame in every step. That works when the other end can leave the line alone and collect the bytes later, which needs a receive buffer of a frame and, in practice, an interrupt or a DMA stream behind it.
+
+A small target has neither. The USART of an STM32F4, for example, holds one byte of receive data and nothing else, so a byte that arrives while the task is elsewhere is a byte that is gone. Such a target has to ask for the frame it wants, and the plant has to wait to be asked:
+
+```toml
+[[tasks]]
+type = "Serial"
+name = "Link"
+port = "/dev/ttyUSB0"
+baud_rate = 115200
+signals = ["altitude_ft", "vs_fpm"]
+read_signals = ["elevator_deg", "throttle", "mode"]
+solicited = true
+read_timeout_ms = 0
+```
+
+The task reads in every step but writes only in the step that heard the target, and it stops reading at the first whole frame instead of waiting for the timeout, because the line is silent after the answer to the request that the target sent. One request draws one answer, and the two ends never leave a byte in the buffer of the other.
+
+`solicited` changes nothing in the frame, and a broadcasting target still works against a solicited plant: the plant answers each frame that it hears.
 
 ## The frame
 

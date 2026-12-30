@@ -44,7 +44,7 @@ signals = ["altitude_ft", "vs_fpm"]
 read_signals = ["elevator_deg", "throttle"]
 ```
 
-`signals` is what the task writes and `read_signals` is what it reads; leave `read_signals` out for a link that reads the frames it writes. See [Serial Communication](../ch05-io/serial.md) for the frame.
+`signals` is what the task writes and `read_signals` is what it reads; leave `read_signals` out for a link that reads the frames it writes. Add `solicited = true` for a link that answers a target only when the target asks, and `read_timeout_ms = 0` to make a step read what the line already holds instead of waiting. See [Serial Communication](../ch05-io/serial.md) for the frame.
 
 ### UDP
 ```toml
