@@ -388,6 +388,20 @@ STATUS: Implemented
 REFINES: REQ-XIL-SUPPORT
 
 [REQUIREMENT]
+UID: REQ-HIL-SOLICITED
+TITLE: Solicited Serial Link
+STATEMENT: >
+  The framework shall support a serial link that answers a target instead of
+  broadcasting to it: the task shall write a frame only in a step in which it
+  received one, and it shall stop reading at the first whole frame rather than
+  wait for the read timeout, because the line is silent after an answer that the
+  target asked for. A target with a receive buffer of one byte, and no interrupt
+  or DMA behind it, needs this, and so does the period of the loop that such a
+  target can hold.
+STATUS: Implemented
+REFINES: REQ-HIL-LINK
+
+[REQUIREMENT]
 UID: REQ-FMU-SIGNALS
 TITLE: Models with Several Named Signals
 STATEMENT: >

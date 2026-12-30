@@ -222,6 +222,19 @@ STEPS:
 EXPECTED_RESULTS: Data is acquired at the configured high sampling rate. The logged output file contains the expected number of samples (e.g., ~20000 for 2 seconds at 10kHz). Timing jitter is within acceptable bounds.
 TEST_TYPE: System, Performance
 
+[TEST_CASE]
+UID: TC-IO-010
+TITLE: Verify a solicited serial link that answers a target instead of broadcasting.
+REFINES: REQ-HIL-SOLICITED, REQ-HIL-LINK
+PRECONDITIONS: A pseudo-terminal with no writer on the far end, and a `SerialTask` with `solicited = true` and `read_timeout_ms = 0`.
+STEPS:
+  1. Step the task with nothing on the line: it shall read no frame and write none, however many steps pass.
+  2. Write one whole frame on the far end.
+  3. Step the task once: it shall read the frame and write exactly one frame of answer.
+  4. Step the task again: the line is silent, and it shall write nothing.
+EXPECTED_RESULTS: The silence of the line is silence, the one request draws one answer, and the task counts the same frames as the line carries.
+TEST_TYPE: Integration, Functional
+
 [/GROUP]
 
 [GROUP]
