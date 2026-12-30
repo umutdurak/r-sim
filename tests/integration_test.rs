@@ -1159,8 +1159,18 @@ fn read_frames(
     master: &mut std::fs::File,
     count: u64,
 ) -> (Vec<framework::Frame>, framework::LinkCounters) {
+    read_frames_within(master, count, 10_000)
+}
+
+/// Reads the frames that arrive on `master` within `milliseconds`.
+#[cfg(unix)]
+fn read_frames_within(
+    master: &mut std::fs::File,
+    count: u64,
+    milliseconds: u64,
+) -> (Vec<framework::Frame>, framework::LinkCounters) {
     use std::io::Read;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(milliseconds);
     let mut decoder = framework::Decoder::new();
     let mut frames = Vec::new();
     let mut buffer = [0u8; 256];
@@ -1243,6 +1253,109 @@ signals = ["altitude", "elevator"]
         "the link should open the port"
     );
     let _ = std::fs::remove_file("/tmp/tc_io_009.toml");
+}
+
+// ============================================================
+// TC-IO-010: A solicited link answers only when it is asked
+// Verifies: REQ-HIL-SOLICITED
+// ============================================================
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_io_010_the_solicited_link_answers_only_when_asked() {
+    // A target that polls the line around its own request needs a plant that is silent until the
+    // request arrives: a broadcast would leave bytes in the target's one byte of receive buffer
+    // while the target sleeps. The test shows the silence, then the answer.
+    let (mut master, slave) = open_pty();
+    let config = format!(
+        r#"
+[[tasks]]
+type = "Serial"
+name = "Link"
+port = "{}"
+baud_rate = 115200
+signals = ["altitude"]
+read_signals = ["elevator"]
+solicited = true
+read_timeout_ms = 1
+"#,
+        slave.display()
+    );
+    let config_path = PathBuf::from("/tmp/tc_io_010.toml");
+    tokio::fs::write(&config_path, &config).await.unwrap();
+
+    let run = tokio::spawn(async move {
+        let config_path = config_path.clone();
+        run_rsim(&[
+            "run",
+            "-c",
+            config_path.to_str().unwrap(),
+            "-s",
+            "3",
+            "-t",
+            "20",
+        ])
+        .await
+    });
+
+    // The loop runs for 700 ms with no request. A solicited link says nothing in that time.
+    let silent = tokio::task::spawn_blocking({
+        let mut master = master.try_clone().expect("the master is cloned");
+        move || read_frames_within(&mut master, 1, 700).0.len()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        silent, 0,
+        "a solicited link should stay silent until a frame arrives"
+    );
+
+    // The request of the target, in the layout of the link.
+    let request = framework::Frame {
+        seq: 0,
+        t_us: 0,
+        kind: framework::KIND_STATE,
+        flags: 0,
+        values: vec![2.5],
+    };
+    let bytes = request.encode().expect("the request encodes");
+    let writer = master
+        .try_clone()
+        .expect("the master is cloned for writing");
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut master = writer;
+        for attempt in 0..50 {
+            match master.write_all(&bytes) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    let _ = attempt;
+                }
+                Err(e) => panic!("cannot write the request: {e}"),
+            }
+        }
+        panic!("the request does not leave the test");
+    })
+    .await
+    .unwrap();
+
+    let (frames, counters) =
+        tokio::task::spawn_blocking(move || read_frames_within(&mut master, 1, 2_000))
+            .await
+            .unwrap();
+    let (success, stdout, stderr) = run.await.unwrap();
+    assert!(
+        success,
+        "the simulation should succeed: {stderr}
+{stdout}"
+    );
+    assert!(
+        !frames.is_empty(),
+        "the solicited link should answer the request, and it answered with {} frames",
+        frames.len()
+    );
+    assert!(counters.crc_errors == 0, "no frame should fail its CRC");
+    let _ = std::fs::remove_file("/tmp/tc_io_010.toml");
 }
 
 // ============================================================

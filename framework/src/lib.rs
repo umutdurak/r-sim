@@ -750,13 +750,17 @@ pub struct SerialTask {
     signals: Vec<String>,
     read_signals: Vec<String>,
     // A port is not `Sync`, and the loop holds every task behind a shared reference, so the port
-    // sits in a mutex. Each step takes it for one short read with a 5 ms timeout and one write.
+    // sits in a mutex. Each step takes it for one short read with a timeout and one write.
     link: Option<std::sync::Mutex<Box<dyn Link>>>,
     decoder: Decoder,
     seq: u32,
     started: std::time::Instant,
     tx_frames: u64,
     tx_errors: u64,
+    read_timeout: std::time::Duration,
+    solicited: bool,
+    /// A whole frame arrived since the last write. A solicited link writes only when it holds one.
+    heard: bool,
     parameters: HashMap<String, Parameter>,
 }
 
@@ -810,8 +814,23 @@ impl SerialTask {
             started: std::time::Instant::now(),
             tx_frames: 0,
             tx_errors: 0,
+            read_timeout: std::time::Duration::from_millis(5),
+            solicited: false,
+            heard: false,
             parameters,
         }
+    }
+
+    /// Makes the link answer only the frames that it receives (REQ-HIL-SOLICITED).
+    pub fn solicited(mut self, solicited: bool) -> Self {
+        self.solicited = solicited;
+        self
+    }
+
+    /// Sets the time that one read waits for the next byte.
+    pub fn read_timeout_ms(mut self, milliseconds: u64) -> Self {
+        self.read_timeout = std::time::Duration::from_millis(milliseconds);
+        self
     }
 
     /// Gives the bytes that the link writes, or `None` when the configuration names no signal.
@@ -834,6 +853,29 @@ impl SerialTask {
         let bytes = frame.encode().map_err(FrameworkError::TaskExecutionError)?;
         self.seq = self.seq.wrapping_add(1);
         Ok(Some(bytes))
+    }
+}
+
+impl SerialTask {
+    /// Writes the health of the line into the outputs of the task, so that a step of the plant can
+    /// log it with the signals (REQ-HIL-LINK).
+    fn publish_counters(&mut self) {
+        let counters = self.decoder.counters();
+        self.outputs
+            .insert("rx_frames".to_string(), counters.frames as f64);
+        self.outputs.insert(
+            "rx_errors".to_string(),
+            (counters.crc_errors + counters.resyncs) as f64,
+        );
+        self.outputs.insert(
+            "age_ms".to_string(),
+            self.decoder
+                .age()
+                .map(|age| age.as_secs_f64() * 1000.0)
+                .unwrap_or(f64::MAX),
+        );
+        self.outputs
+            .insert("tx_frames".to_string(), self.tx_frames as f64);
     }
 }
 
@@ -927,7 +969,7 @@ impl IoTask for SerialTask {
             return Ok(());
         }
         let link: Box<dyn Link> = match serialport::new(&self.port, self.baud_rate)
-            .timeout(std::time::Duration::from_millis(5))
+            .timeout(self.read_timeout)
             .open()
         {
             Ok(port) => Box::new(port),
@@ -968,7 +1010,6 @@ impl IoTask for SerialTask {
             );
             return Ok(());
         }
-        let mut received = Vec::new();
         if let Some(link) = self.link.as_ref() {
             let mut link = link.lock().map_err(|_| {
                 FrameworkError::TaskExecutionError(format!(
@@ -980,37 +1021,34 @@ impl IoTask for SerialTask {
             loop {
                 match link.read(&mut buffer) {
                     Ok(0) => break,
-                    Ok(count) => received.extend_from_slice(&buffer[..count]),
+                    Ok(count) => {
+                        // The decoder, the signals and the counters are fields of the task, so the
+                        // read can decode as it goes instead of holding every byte of the step.
+                        let mut whole = false;
+                        for frame in self.decoder.push(&buffer[..count]) {
+                            if frame.values.len() != self.read_signals.len() {
+                                continue;
+                            }
+                            whole = true;
+                            self.heard = true;
+                            for (name, value) in self.read_signals.iter().zip(frame.values.iter()) {
+                                self.outputs.insert(name.clone(), f64::from(*value));
+                            }
+                        }
+                        // A solicited link wants one whole frame, and the line is silent after it:
+                        // waiting for the read timeout would spend the step of the loop on that
+                        // silence (REQ-HIL-SOLICITED).
+                        if self.solicited && whole {
+                            break;
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(FrameworkError::IoError(e)),
                 }
             }
         }
-        for frame in self.decoder.push(&received) {
-            if frame.values.len() != self.read_signals.len() {
-                continue;
-            }
-            for (name, value) in self.read_signals.iter().zip(frame.values.iter()) {
-                self.outputs.insert(name.clone(), f64::from(*value));
-            }
-        }
-        let counters = self.decoder.counters();
-        self.outputs
-            .insert("rx_frames".to_string(), counters.frames as f64);
-        self.outputs.insert(
-            "rx_errors".to_string(),
-            (counters.crc_errors + counters.resyncs) as f64,
-        );
-        self.outputs.insert(
-            "age_ms".to_string(),
-            self.decoder
-                .age()
-                .map(|age| age.as_secs_f64() * 1000.0)
-                .unwrap_or(f64::MAX),
-        );
-        self.outputs
-            .insert("tx_frames".to_string(), self.tx_frames as f64);
+        self.publish_counters();
         Ok(())
     }
 
@@ -1024,6 +1062,11 @@ impl IoTask for SerialTask {
             return Ok(());
         }
         let t_us = self.started.elapsed().as_micros() as u32;
+        // A solicited link is silent until it hears the target: the target asked, and the step
+        // answers it. A broadcast link writes every step.
+        if self.solicited && !self.heard {
+            return Ok(());
+        }
         let bytes = match self.frame_bytes(t_us)? {
             Some(bytes) => bytes,
             None => return Ok(()),
@@ -1037,6 +1080,7 @@ impl IoTask for SerialTask {
             })?;
             match link.write_all(&bytes) {
                 Ok(()) => {
+                    self.heard = false;
                     self.tx_frames = self.tx_frames.wrapping_add(1);
                     logln!(
                         "    Serial Task {} wrote frame {} ({} bytes).",
@@ -1748,6 +1792,21 @@ pub struct SerialConfig {
     /// the link reads the frames it writes, which is the case of a symmetric link.
     #[serde(default)]
     read_signals: Vec<String>,
+    /// True for a link that answers instead of broadcasting: it writes a frame only in a step in
+    /// which it received one (REQ-HIL-SOLICITED). A target with one byte of receive buffer needs
+    /// this, because it cannot listen while it waits.
+    #[serde(default)]
+    solicited: bool,
+    /// The time that one read waits for the next byte, in milliseconds. A solicited link wants a
+    /// short one, so that the reply follows the request without the wait of a stream whose sender
+    /// has nothing more to say.
+    #[serde(default = "default_read_timeout_ms")]
+    read_timeout_ms: u64,
+}
+
+/// The default time that one read waits for the next byte.
+fn default_read_timeout_ms() -> u64 {
+    5
 }
 
 #[derive(Debug, Deserialize)]
@@ -1841,13 +1900,17 @@ fn create_gpio_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, Frame
 
 fn create_serial_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::Serial(cfg) = config {
-        Ok(Box::new(SerialTask::with_read_signals(
-            cfg.name,
-            cfg.port,
-            cfg.baud_rate,
-            cfg.signals,
-            cfg.read_signals,
-        )))
+        Ok(Box::new(
+            SerialTask::with_read_signals(
+                cfg.name,
+                cfg.port,
+                cfg.baud_rate,
+                cfg.signals,
+                cfg.read_signals,
+            )
+            .solicited(cfg.solicited)
+            .read_timeout_ms(cfg.read_timeout_ms),
+        ))
     } else {
         Err(FrameworkError::ConfigurationError(
             "Invalid config for Serial task".to_string(),
