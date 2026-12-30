@@ -7,9 +7,17 @@ A modular, real-time co-simulation framework written in Rust for hardware-in-the
 ## Features
 
 - **Task-based simulation engine** — Periodic execution with configurable time steps and topological dependency ordering
-- **FMU co-simulation** — Load and execute external models via dynamic libraries (`cdylib`)
-- **Multi-protocol I/O** — GPIO, Serial, UDP, Analog, Modbus TCP with synchronized read/write cycles
+- **FMU co-simulation** — Load and execute external models via dynamic libraries (`cdylib`), with
+  either a single `do_step` output or a set of named inputs and outputs
+- **Data flow between tasks** — Outputs move to the inputs of the tasks that depend on them, by name,
+  directly or through a memory block that models a one-cycle delay
+- **Framed serial link** — One frame per step over a serial port, with a sequence counter and a CRC,
+  fault counters, and a pseudo-terminal fallback for a bench without hardware
+- **UDP, GPIO, Analog, Modbus TCP** — The remaining I/O tasks; only UDP and Serial drive a device
 - **Causal loop detection** — Automatic cycle detection with memory block resolution
+- **Timing record** — Lateness, deadline misses, busy time and a histogram of every cycle, at the end
+  of a run and through the web interface
+- **Real-time service** — `--rt` locks the memory of the process and asks for `SCHED_FIFO`
 - **Web monitoring** — Real-time `/data`, `/graph`, and `/parameters` endpoints via Warp
 - **Lifecycle control** — HTTP-based pause/resume/stop control
 - **TOML configuration** — Declarative simulation setup with task definitions, dependencies, and logging
@@ -28,6 +36,9 @@ cargo build
 
 # Run with custom duration and time step
 ./target/debug/r-sim run -c my_config.toml --simulation-duration-secs 60 --time-step-millis 50
+
+# Run a 100 Hz hardware-in-the-loop loop, silently, with the real-time service of the kernel
+./target/debug/r-sim run -c my_config.toml -s 60 -t 10 --quiet --rt
 ```
 
 ## CLI Commands

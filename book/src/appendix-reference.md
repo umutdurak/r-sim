@@ -29,7 +29,7 @@ Scenario Options:
 
 | Endpoint | Method | Request | Response |
 |----------|--------|---------|----------|
-| `/data` | GET | — | `{ current_time_secs, task_execution_times_micros }` |
+| `/data` | GET | — | `{ current_time_secs, task_outputs, task_execution_times_micros, timing }` |
 | `/graph` | GET | — | `{ tasks: [], dependencies: [] }` |
 | `/parameters` | GET | — | `{ task_name: { param_name: value } }` |
 | `/parameters/set` | POST | `{ task_name, param_name, param_value }` | `"Parameter set successfully."` |
@@ -48,7 +48,7 @@ Scenario Options:
 | `Custom` | `name` | — |
 | `Fmu` | `name`, `path` | — |
 | `Gpio` | `name`, `pins` | — |
-| `Serial` | `name`, `port`, `baud_rate` | — |
+| `Serial` | `name`, `port`, `baud_rate` | `signals`, `read_signals` |
 | `Udp` | `name`, `local_addr`, `remote_addr` | — |
 | `Analog` | `name`, `channels`, `is_input` | `sampling_rate_hz` |
 | `ModbusTcp` | `name`, `ip_address`, `port` | — |
@@ -60,6 +60,19 @@ Scenario Options:
 | `to` | Yes | Task name |
 | `type` | Yes | `"direct"`, `"memory_block"` |
 | `data_flow` | Yes | `"output_to_input"` |
+
+### Timing Record
+
+The loop keeps a record of how well it held its step, at `/data` under `timing` and as one line at the end of a run:
+
+| Field | Meaning |
+|-------|---------|
+| `ticks` | The cycles of the loop |
+| `missed` | The cycles that ended later than their deadline |
+| `max_late_us`, `mean_late_us` | The worst and the mean lateness of the start of a cycle |
+| `max_busy_us`, `mean_busy_us` | The worst and the mean busy part of a cycle |
+| `late_under_100us`, `late_under_1ms`, `late_over_1ms` | The histogram of the lateness |
+| `step_us` | The step of the loop |
 
 ### Logging Fields
 | Field | Type | Description |

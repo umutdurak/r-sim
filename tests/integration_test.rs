@@ -1,6 +1,6 @@
-use std::process::{Command, Stdio};
-use std::path::PathBuf;
 use std::io::{BufReader, Read};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use tokio::time::{timeout, Duration};
 
 /// Helper: run r-sim with given args and return (exit_success, stdout, stderr)
@@ -68,7 +68,13 @@ name = "TestTask"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _stderr) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "2", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "2",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -109,7 +115,13 @@ name = "IndependentB"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -146,7 +158,13 @@ data_flow = "output_to_input"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -204,7 +222,13 @@ data_flow = "feedback"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -238,7 +262,13 @@ name = "SlowTask"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -266,7 +296,13 @@ name = "UserDefinedTask"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -289,8 +325,8 @@ name = "UserDefinedTask"
 // ============================================================
 #[tokio::test]
 async fn tc_fmu_001_fmu_loading_and_execution() {
-    let fmu_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug/deps/libfmu_test.dylib");
+    let fmu_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/deps/libfmu_test.dylib");
 
     if !fmu_path.exists() {
         eprintln!("SKIP: FMU library not found at {:?}", fmu_path);
@@ -310,15 +346,17 @@ path = "{}"
     tokio::fs::write(&config_path, &config).await.unwrap();
 
     let (success, stdout, stderr) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
-    assert!(
-        success,
-        "FMU simulation should succeed. stderr: {}",
-        stderr
-    );
+    assert!(success, "FMU simulation should succeed. stderr: {}", stderr);
     assert!(
         stdout.contains("Library loaded successfully"),
         "FMU library should load"
@@ -348,7 +386,13 @@ pins = [1, 2, 3]
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -377,7 +421,13 @@ remote_addr = "127.0.0.1:18081"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -404,7 +454,13 @@ is_input = true
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -431,7 +487,13 @@ port = 1502
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -462,7 +524,13 @@ logged_outputs = { ConfigTest = ["custom_output"] }
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -472,7 +540,9 @@ logged_outputs = { ConfigTest = ["custom_output"] }
     assert!(stdout.contains("CSV headers written"));
 
     tokio::fs::remove_file(&config_path).await.ok();
-    tokio::fs::remove_file("/tmp/tc_conf_001_log.csv").await.ok();
+    tokio::fs::remove_file("/tmp/tc_conf_001_log.csv")
+        .await
+        .ok();
 }
 
 // ============================================================
@@ -499,7 +569,13 @@ logged_outputs = {{ LoggedTask = ["custom_output"] }}
     tokio::fs::write(&config_path, &config).await.unwrap();
 
     let (success, _, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -510,7 +586,11 @@ logged_outputs = {{ LoggedTask = ["custom_output"] }}
 
     let content = tokio::fs::read_to_string(&log_file).await.unwrap();
     let lines: Vec<&str> = content.lines().collect();
-    assert!(lines.len() >= 2, "CSV should have header + data rows. Got: {}", lines.len());
+    assert!(
+        lines.len() >= 2,
+        "CSV should have header + data rows. Got: {}",
+        lines.len()
+    );
     assert!(
         lines[0].contains("Time"),
         "First line should be CSV header with 'Time'"
@@ -547,7 +627,13 @@ this is not valid toml at all {{{
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, _stdout, stderr) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -578,14 +664,23 @@ path = "/nonexistent/path/to/phantom.dylib"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, stderr) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
     assert!(!success, "Missing FMU should cause failure");
     let combined = format!("{}{}", stdout, stderr);
     assert!(
-        combined.contains("error") || combined.contains("Error") || combined.contains("not found") || combined.contains("No such file"),
+        combined.contains("error")
+            || combined.contains("Error")
+            || combined.contains("not found")
+            || combined.contains("No such file"),
         "Should report a library loading error"
     );
 
@@ -608,7 +703,11 @@ name = "ScenarioTask"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (save_ok, save_out, _) = run_rsim(&[
-        "scenario", "save", "test_scenario_006", "-c", config_path.to_str().unwrap(),
+        "scenario",
+        "save",
+        "test_scenario_006",
+        "-c",
+        config_path.to_str().unwrap(),
     ])
     .await;
     assert!(save_ok, "Scenario save should succeed");
@@ -627,7 +726,9 @@ name = "ScenarioTask"
 
     // Clean up
     tokio::fs::remove_file(&config_path).await.ok();
-    tokio::fs::remove_file("scenarios/test_scenario_006.toml").await.ok();
+    tokio::fs::remove_file("scenarios/test_scenario_006.toml")
+        .await
+        .ok();
 }
 
 // ============================================================
@@ -667,9 +768,11 @@ name = "MetricsTask"
 
     // Query the /data endpoint for execution time metrics
     let client = reqwest::Client::new();
-    let resp = client.get("http://127.0.0.1:3030/data")
+    let resp = client
+        .get("http://127.0.0.1:3030/data")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
 
     kill_child(child_id);
     let _ = child.wait();
@@ -715,9 +818,11 @@ name = "LifecycleTask"
     let client = reqwest::Client::new();
 
     // Pause
-    let pause_resp = client.get("http://127.0.0.1:3030/control?cmd=pause")
+    let pause_resp = client
+        .get("http://127.0.0.1:3030/control?cmd=pause")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(pause_resp.is_ok(), "Pause command should succeed");
     let pause_body = pause_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -729,9 +834,11 @@ name = "LifecycleTask"
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Resume
-    let resume_resp = client.get("http://127.0.0.1:3030/control?cmd=resume")
+    let resume_resp = client
+        .get("http://127.0.0.1:3030/control?cmd=resume")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(resume_resp.is_ok(), "Resume command should succeed");
     let resume_body = resume_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -743,9 +850,11 @@ name = "LifecycleTask"
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Stop
-    let stop_resp = client.get("http://127.0.0.1:3030/control?cmd=stop")
+    let stop_resp = client
+        .get("http://127.0.0.1:3030/control?cmd=stop")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(stop_resp.is_ok(), "Stop command should succeed");
     let stop_body = stop_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -779,9 +888,11 @@ name = "MonitoredTask"
     let client = reqwest::Client::new();
 
     // Test /data endpoint
-    let data_resp = client.get("http://127.0.0.1:3030/data")
+    let data_resp = client
+        .get("http://127.0.0.1:3030/data")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(data_resp.is_ok(), "/data endpoint should be reachable");
     let data_body = data_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -791,9 +902,11 @@ name = "MonitoredTask"
     );
 
     // Test /graph endpoint
-    let graph_resp = client.get("http://127.0.0.1:3030/graph")
+    let graph_resp = client
+        .get("http://127.0.0.1:3030/graph")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(graph_resp.is_ok(), "/graph endpoint should be reachable");
     let graph_body = graph_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -807,10 +920,15 @@ name = "MonitoredTask"
     );
 
     // Test /parameters endpoint
-    let params_resp = client.get("http://127.0.0.1:3030/parameters")
+    let params_resp = client
+        .get("http://127.0.0.1:3030/parameters")
         .timeout(Duration::from_secs(3))
-        .send().await;
-    assert!(params_resp.is_ok(), "/parameters endpoint should be reachable");
+        .send()
+        .await;
+    assert!(
+        params_resp.is_ok(),
+        "/parameters endpoint should be reachable"
+    );
 
     kill_child(child_id);
     let _ = child.wait();
@@ -823,8 +941,8 @@ name = "MonitoredTask"
 // ============================================================
 #[tokio::test]
 async fn tc_fmu_002_fmu_parameter_tuning_via_web() {
-    let fmu_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug/deps/libfmu_test.dylib");
+    let fmu_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/deps/libfmu_test.dylib");
 
     if !fmu_path.exists() {
         eprintln!("SKIP: FMU library not found at {:?}", fmu_path);
@@ -849,9 +967,11 @@ path = "{}"
     let client = reqwest::Client::new();
 
     // GET current parameters
-    let params_resp = client.get("http://127.0.0.1:3030/parameters")
+    let params_resp = client
+        .get("http://127.0.0.1:3030/parameters")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(params_resp.is_ok(), "/parameters should be reachable");
     let params_body = params_resp.unwrap().text().await.unwrap_or_default();
     assert!(
@@ -866,18 +986,26 @@ path = "{}"
         "param_name": "gain",
         "param_value": { "Float": 2.5 }
     });
-    let set_resp = client.post("http://127.0.0.1:3030/parameters/set")
+    let set_resp = client
+        .post("http://127.0.0.1:3030/parameters/set")
         .json(&set_body)
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     assert!(set_resp.is_ok(), "Parameter set should succeed");
     let set_status = set_resp.unwrap().status();
-    assert!(set_status.is_success(), "Set parameter should return 200. Got: {}", set_status);
+    assert!(
+        set_status.is_success(),
+        "Set parameter should return 200. Got: {}",
+        set_status
+    );
 
     // Verify the parameter was updated
-    let params_resp2 = client.get("http://127.0.0.1:3030/parameters")
+    let params_resp2 = client
+        .get("http://127.0.0.1:3030/parameters")
         .timeout(Duration::from_secs(3))
-        .send().await;
+        .send()
+        .await;
     let params_body2 = params_resp2.unwrap().text().await.unwrap_or_default();
     assert!(
         params_body2.contains("2.5"),
@@ -896,8 +1024,8 @@ path = "{}"
 // ============================================================
 #[tokio::test]
 async fn tc_fmu_003_model_integration() {
-    let fmu_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug/deps/libfmu_test.dylib");
+    let fmu_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/deps/libfmu_test.dylib");
 
     if !fmu_path.exists() {
         eprintln!("SKIP: FMU library not found at {:?}", fmu_path);
@@ -923,7 +1051,13 @@ name = "Controller"
     tokio::fs::write(&config_path, &config).await.unwrap();
 
     let (success, stdout, stderr) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -954,6 +1088,8 @@ name = "Controller"
 // ============================================================
 #[tokio::test]
 async fn tc_io_002_serial_task() {
+    // A link that names no signal relays nothing, and it opens no port: the configuration of a
+    // plant that only simulates needs none, and a missing device must not stop it.
     let config = r#"
 [[tasks]]
 type = "Serial"
@@ -965,25 +1101,239 @@ baud_rate = 115200
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
     assert!(success, "Serial simulation should succeed");
     assert!(
-        stdout.contains("Serial Task Serial_Test initialized for port /dev/ttyUSB0 at 115200 baud"),
-        "Serial task should initialize with correct port and baud rate"
+        stdout.contains("Serial Task Serial_Test names no signal; it relays nothing."),
+        "a link without signals should say that it relays nothing"
     );
     assert!(
-        stdout.contains("Serial Task Serial_Test reading inputs"),
-        "Serial task should read inputs"
-    );
-    assert!(
-        stdout.contains("Serial Task Serial_Test writing outputs"),
-        "Serial task should write outputs"
+        !stdout.contains("opened /dev/ttyUSB0"),
+        "a link without signals should not open its port"
     );
 
     tokio::fs::remove_file(&config_path).await.ok();
+}
+
+/// Gives the master side and the slave path of a new pseudo-terminal (REQ-HIL-LINK).
+#[cfg(unix)]
+fn open_pty() -> (std::fs::File, PathBuf) {
+    use std::os::unix::io::FromRawFd;
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(
+            master >= 0,
+            "posix_openpt: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(libc::grantpt(master), 0);
+        assert_eq!(libc::unlockpt(master), 0);
+        let name = libc::ptsname(master);
+        assert!(
+            !name.is_null(),
+            "ptsname: {}",
+            std::io::Error::last_os_error()
+        );
+        let path = std::ffi::CStr::from_ptr(name)
+            .to_string_lossy()
+            .into_owned();
+        // The test reads the master without blocking: a read that finds no byte must return.
+        let flags = libc::fcntl(master, libc::F_GETFL);
+        libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        (std::fs::File::from_raw_fd(master), PathBuf::from(path))
+    }
+}
+
+/// Reads the frames that arrive on `master` until `count` of them passed, or the deadline came.
+#[cfg(unix)]
+fn read_frames(
+    master: &mut std::fs::File,
+    count: u64,
+) -> (Vec<framework::Frame>, framework::LinkCounters) {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut decoder = framework::Decoder::new();
+    let mut frames = Vec::new();
+    let mut buffer = [0u8; 256];
+    while decoder.counters().frames < count && std::time::Instant::now() < deadline {
+        match master.read(&mut buffer) {
+            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(n) => frames.extend(decoder.push(&buffer[..n])),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => panic!("cannot read the pseudo-terminal: {e}"),
+        }
+    }
+    (frames, decoder.counters())
+}
+
+// ============================================================
+// TC-IO-009: The serial link carries frames of the configured signals
+// Verifies: REQ-HIL-LINK
+// ============================================================
+#[cfg(unix)]
+#[tokio::test]
+async fn tc_io_009_serial_link_carries_frames() {
+    let (mut master, slave) = open_pty();
+    let config = format!(
+        r#"
+[[tasks]]
+type = "Serial"
+name = "Link"
+port = "{}"
+baud_rate = 115200
+signals = ["altitude", "elevator"]
+"#,
+        slave.display()
+    );
+    let config_path = PathBuf::from("/tmp/tc_io_009.toml");
+    tokio::fs::write(&config_path, &config).await.unwrap();
+
+    let run = tokio::spawn(async move {
+        let config_path = config_path.clone();
+        run_rsim(&[
+            "run",
+            "-c",
+            config_path.to_str().unwrap(),
+            "-s",
+            "2",
+            "-t",
+            "20",
+        ])
+        .await
+    });
+
+    // The loop writes one frame for each step, so two seconds of twenty milliseconds carry about a
+    // hundred frames; a dozen of them prove the link without holding the test for long.
+    let (frames, counters) = tokio::task::spawn_blocking(move || read_frames(&mut master, 12))
+        .await
+        .unwrap();
+    let (success, stdout, stderr) = run.await.unwrap();
+    assert!(
+        success,
+        "the simulation should succeed: {stderr}
+{stdout}"
+    );
+    assert!(
+        frames.len() >= 12,
+        "the link should carry the frames of the loop, and it carried {}",
+        frames.len()
+    );
+    let frame = &frames[0];
+    assert_eq!(
+        frame.values.len(),
+        2,
+        "a frame carries the configured signals"
+    );
+    assert_eq!(frame.seq, 0, "the first frame of a run counts from zero");
+    assert!(counters.crc_errors == 0, "no frame should fail its CRC");
+    assert!(
+        stdout.contains("Serial Task Link opened"),
+        "the link should open the port"
+    );
+    let _ = std::fs::remove_file("/tmp/tc_io_009.toml");
+}
+
+// ============================================================
+// TC-FMU-004: A value moves along a dependency
+// Verifies: REQ-FMU-SIGNALS, REQ-DATA-FLOW
+// ============================================================
+#[test]
+fn tc_fmu_004_a_value_moves_along_a_dependency() {
+    // Two models, the first with one output that follows the time of the simulation, the second with
+    // one input and one output that adds one. A value that arrives gives an echo above one, and an
+    // echo of exactly one is a value that never moved.
+    let library = |name: &str| {
+        format!(
+            "target/debug/{}{}{}",
+            std::env::consts::DLL_PREFIX,
+            name,
+            std::env::consts::DLL_SUFFIX
+        )
+    };
+    let log = "/tmp/tc_fmu_004.csv";
+    let config = format!(
+        r#"
+[[tasks]]
+type = "Fmu"
+name = "Source"
+path = "{}"
+
+[[tasks]]
+type = "Fmu"
+name = "Echo"
+path = "{}"
+
+[[dependencies]]
+from = "Source"
+to = "Echo"
+type = "direct"
+data_flow = "output_to_input"
+
+[logging]
+log_file = "{}"
+log_interval_millis = 50
+logged_outputs = {{ Source = ["value"], Echo = ["echo"] }}
+"#,
+        library("fmu_test"),
+        library("fmu_echo"),
+        log
+    );
+    let config_path = PathBuf::from("/tmp/tc_fmu_004.toml");
+    std::fs::write(&config_path, config).expect("the configuration is written");
+
+    let output = Command::new("target/debug/r-sim")
+        .args([
+            "run",
+            "-c",
+            config_path.to_str().unwrap(),
+            "-s",
+            "1",
+            "-t",
+            "50",
+            "--quiet",
+        ])
+        .output()
+        .expect("the simulation runs");
+    assert!(
+        output.status.success(),
+        "the simulation should succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let text = std::fs::read_to_string(log).expect("the run writes its log");
+    let echoes: Vec<f64> = text
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split(',').collect();
+            fields.get(2).and_then(|field| field.parse().ok())
+        })
+        .collect();
+    assert!(
+        !echoes.is_empty(),
+        "the log should hold the echo of the run: {text}"
+    );
+    let last = *echoes.last().unwrap();
+    assert!(last > 1.5, "the value should reach the echo: {echoes:?}");
+    // The source counts the time of the simulation, so the echo follows it: a run of one second at
+    // fifty milliseconds ends near the twenty-first step, and the echo is one above it.
+    assert!(
+        last < 30.0,
+        "the echo should follow the time of the run: {echoes:?}"
+    );
+    let _ = std::fs::remove_file(log);
 }
 
 // ============================================================
@@ -1001,7 +1351,13 @@ name = "ExtensibleTask"
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -1046,7 +1402,13 @@ is_input = true
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 
@@ -1055,7 +1417,10 @@ is_input = true
     // Verify all I/O tasks are created
     assert!(stdout.contains("GPIO_Sync"), "GPIO task should be created");
     assert!(stdout.contains("UDP_Sync"), "UDP task should be created");
-    assert!(stdout.contains("Analog_Sync"), "Analog task should be created");
+    assert!(
+        stdout.contains("Analog_Sync"),
+        "Analog task should be created"
+    );
 
     // Verify I/O tasks are initialized
     assert!(
@@ -1098,7 +1463,13 @@ sampling_rate_hz = 10000
     tokio::fs::write(&config_path, config).await.unwrap();
 
     let (success, stdout, _) = run_rsim(&[
-        "run", "-c", config_path.to_str().unwrap(), "-s", "1", "-t", "500",
+        "run",
+        "-c",
+        config_path.to_str().unwrap(),
+        "-s",
+        "1",
+        "-t",
+        "500",
     ])
     .await;
 

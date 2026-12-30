@@ -40,7 +40,11 @@ type = "Serial"
 name = "UART_Link"
 port = "/dev/ttyUSB0"
 baud_rate = 115200
+signals = ["altitude_ft", "vs_fpm"]
+read_signals = ["elevator_deg", "throttle"]
 ```
+
+`signals` is what the task writes and `read_signals` is what it reads; leave `read_signals` out for a link that reads the frames it writes. See [Serial Communication](../ch05-io/serial.md) for the frame.
 
 ### UDP
 ```toml

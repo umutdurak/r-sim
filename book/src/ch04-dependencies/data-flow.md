@@ -34,6 +34,10 @@ data_flow = "output_to_input"
 
 This defines a simple chain: `Sensor → Controller → Actuator`.
 
+## Which value goes where
+
+A `direct` dependency with `data_flow = "output_to_input"` copies **every output of `from` into `to` with the same name**. A task that declares an input of that name receives it; a task that does not know the name ignores it. Names are the wiring, so a model and a link agree on `altitude_ft` without a table of connections, and a task may carry more outputs than its consumer needs.
+
 ## Dependency Types
 
 r-sim supports two dependency types:
@@ -50,9 +54,11 @@ type = "direct"
 data_flow = "output_to_input"
 ```
 
+A link that closes a loop needs one of each: the plant feeds the link directly, and the link feeds the plant through a memory block, because the command of the target arrives one cycle after the state that it answered. The topological sort ignores memory blocks, so a loop that a memory block breaks is not a causal loop.
+
 ### Memory Block Dependencies
 
-A **memory block dependency** introduces a one-step delay. The output of `from` at time step `n` becomes available as the input of `to` at time step `n+1`. This is used to break causal loops (covered in a later section).
+A **memory block dependency** introduces a one-step delay, and it carries the value just like a direct dependency. The output of `from` at time step `n` becomes available as the input of `to` at time step `n+1`. This is used to break causal loops (covered in a later section).
 
 ```toml
 [[dependencies]]

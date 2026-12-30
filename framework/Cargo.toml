@@ -16,3 +16,10 @@ reqwest = { version = "0.11", features = ["json"] }
 tokio-tungstenite = "0.17"
 futures-util = "0.3"
 libloading = "0.8"
+# The serial link of the hardware-in-the-loop bench (REQ-HIL-LINK). Enumeration is off, so the
+# crate needs no libudev on the Raspberry Pi.
+serialport = { version = "4", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+# Raw mode for a pseudo-terminal on a bench without hardware (REQ-HIL-LINK).
+libc = "0.2"

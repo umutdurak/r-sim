@@ -373,6 +373,72 @@ REFINES: REQ-FRAMEWORK
 [/GROUP]
 
 [GROUP]
+TITLE: Hardware-in-the-Loop Link
+REFINES: REQ-FRAMEWORK
+
+[REQUIREMENT]
+UID: REQ-HIL-LINK
+TITLE: Framed Serial Link
+STATEMENT: >
+  The framework shall carry the signal set of a simulation step between the plant
+  and a target over a serial line as a fixed, self-delimiting frame with a magic, a
+  version, a sequence counter, a length and a CRC-16/CCITT-FALSE, and it shall
+  resynchronise after a fault without retransmission.
+STATUS: Implemented
+REFINES: REQ-XIL-SUPPORT
+
+[REQUIREMENT]
+UID: REQ-FMU-SIGNALS
+TITLE: Models with Several Named Signals
+STATEMENT: >
+  The framework shall support models that list several named inputs and outputs
+  through the symbols fmu_inputs, fmu_outputs, fmu_set_input, fmu_get_output and
+  fmu_step, in addition to the single-output do_step model.
+STATUS: Implemented
+REFINES: REQ-FMU-SUPPORT
+
+[REQUIREMENT]
+UID: REQ-DATA-FLOW
+TITLE: Data Flow Between Tasks
+STATEMENT: >
+  The framework shall move the outputs of a task to the inputs of the tasks that
+  depend on it, matching by name, for both a direct dependency and a memory block,
+  and it shall exclude memory blocks from the causal order.
+STATUS: Implemented
+REFINES: REQ-FRAMEWORK
+
+[REQUIREMENT]
+UID: REQ-TIMING-ACCOUNTING
+TITLE: Timing Record of the Loop
+STATEMENT: >
+  The framework shall record, for every cycle of the loop, the lateness of its
+  start, its busy time and whether it missed its deadline, and it shall publish
+  the record at the end of a run and through the web interface.
+STATUS: Implemented
+REFINES: REQ-FRAMEWORK
+
+[REQUIREMENT]
+UID: REQ-RT-SERVICE
+TITLE: Real-Time Service
+STATEMENT: >
+  The framework shall be able to lock the memory of the process and to run the loop
+  under the real-time scheduler, and it shall report when the operating system
+  refuses either.
+STATUS: Implemented
+REFINES: REQ-FRAMEWORK
+
+[REQUIREMENT]
+UID: REQ-QUIET-LOOP
+TITLE: Quiet Loop
+STATEMENT: >
+  The framework shall be able to run the loop without printing a line for each
+  step, so that the log of the run is not the slowest part of a cycle.
+STATUS: Implemented
+REFINES: REQ-TIMING-ACCOUNTING
+
+[/GROUP]
+
+[GROUP]
 TITLE: Advanced Simulation Features
 REFINES: REQ-FRAMEWORK
 
@@ -393,7 +459,7 @@ STATEMENT: >
   The framework shall explicitly support various X-in-the-Loop (XiL) testing methodologies,
   including Model-in-the-Loop (MIL), Software-in-the-Loop (SIL), and Hardware-in-the-Loop (HIL),
   by providing appropriate interfaces and functionalities for each.
-STATUS: Not Implemented
+STATUS: Partially Implemented (the framed serial link and the hardware-in-the-loop bench)
 REFINES: REQ-FRAMEWORK
 
 [REQUIREMENT]
@@ -414,7 +480,7 @@ TITLE: Current Framework Status
 [NOTE]
 TITLE: Post-Compilation Fixes
 STATEMENT: >
-  The framework currently compiles successfully after addressing duplicate code definitions and error handling issues. A minor `unused import` warning for `tokio::net::UdpSocket` remains, but does not affect functionality. The `REQ-FMI-VERSION` remains blocked due to the instability of the Rust FMI crate.
+  The framework builds without warnings. `REQ-FMI-VERSION` remains blocked due to the instability of the Rust FMI crate. The hardware-in-the-loop link, the named-signal models, the data flow between tasks and the timing record are implemented and covered by the integration tests; a plant and a target exercise them over a pseudo-terminal in the `avio-hil` project.
 [/NOTE]
 
 [/GROUP]

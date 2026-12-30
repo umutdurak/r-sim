@@ -1,19 +1,48 @@
-use std::path::PathBuf;
-use tokio::fs;
-use tokio::time::{self, Duration, timeout};
-use petgraph::graph::{DiGraph, NodeIndex};
-use petgraph::algo::toposort;
-use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
+use async_trait::async_trait;
 use csv::Writer;
-use std::fs::File;
+use libloading::{Library, Symbol};
+use petgraph::algo::toposort;
+use petgraph::graph::{DiGraph, NodeIndex};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
-use warp::Filter;
-use tokio::sync::{watch, RwLock};
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use async_trait::async_trait;
-use libloading::{Library, Symbol};
+use tokio::fs;
+use tokio::sync::{watch, RwLock};
+use tokio::time::{self, Duration};
+use warp::Filter;
+
+mod frame;
+pub use frame::{crc16, frame_len, Decoder, Frame, LinkCounters, KIND_STATE, MAX_SIGNALS};
+
+/// Silences the per-step log of the simulation loop (REQ-QUIET-LOOP).
+///
+/// A cycle at 100 Hz or faster cannot print ten lines per step: the standard output becomes the
+/// slowest part of the cycle, and the log itself causes the deadline misses that the loop measures.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether the simulation loop logs each step.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+/// Tells whether the simulation loop is silent.
+pub fn is_quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
+}
+
+/// Prints one line unless the loop runs quiet.
+macro_rules! logln {
+    ($($arg:tt)*) => {
+        if !$crate::is_quiet() {
+            println!($($arg)*);
+        }
+    };
+}
 
 #[derive(Error, Debug)]
 pub enum FrameworkError {
@@ -51,6 +80,81 @@ pub struct SimulationData {
     pub current_time_secs: f64,
     pub task_outputs: HashMap<String, HashMap<String, f64>>,
     pub task_execution_times_micros: HashMap<String, u64>,
+    /// The timing record of the loop (REQ-TIMING-ACCOUNTING).
+    pub timing: TimingStats,
+}
+
+/// Records how well the loop of the simulation kept its schedule (REQ-TIMING-ACCOUNTING).
+///
+/// A cycle that runs late does not fail in an obvious way: it stays silent and the plant drifts.
+/// The record makes lateness, deadline misses and the busy part of each cycle visible, so a run on
+/// a laptop and a run on a Raspberry Pi compare with figures rather than impressions.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TimingStats {
+    /// The number of cycles the loop ran.
+    pub ticks: u64,
+    /// The number of cycles that ended later than their deadline.
+    pub missed: u64,
+    /// The worst lateness of the start of a cycle, in microseconds.
+    pub max_late_us: u64,
+    /// The mean lateness of the start of a cycle, in microseconds.
+    pub mean_late_us: f64,
+    /// The worst busy time of a cycle, from its start to its last write, in microseconds.
+    pub max_busy_us: u64,
+    /// The mean busy time of a cycle, in microseconds.
+    pub mean_busy_us: f64,
+    /// The number of cycles whose lateness stayed under 100 µs.
+    pub late_under_100us: u64,
+    /// The number of cycles whose lateness stayed between 100 µs and 1 ms.
+    pub late_under_1ms: u64,
+    /// The number of cycles whose lateness was at least 1 ms.
+    pub late_over_1ms: u64,
+    /// The step of the loop, in microseconds.
+    pub step_us: u64,
+}
+
+impl TimingStats {
+    /// Adds one cycle to the record.
+    fn record(&mut self, late: Duration, busy: Duration, step: Duration) {
+        self.ticks += 1;
+        self.step_us = step.as_micros() as u64;
+        let late_us = late.as_micros() as u64;
+        self.max_late_us = self.max_late_us.max(late_us);
+        self.mean_late_us += (late_us as f64 - self.mean_late_us) / self.ticks as f64;
+        if late >= step {
+            self.missed += 1;
+        }
+        if late_us < 100 {
+            self.late_under_100us += 1;
+        } else if late_us < 1_000 {
+            self.late_under_1ms += 1;
+        } else {
+            self.late_over_1ms += 1;
+        }
+        let busy_us = busy.as_micros() as u64;
+        self.max_busy_us = self.max_busy_us.max(busy_us);
+        self.mean_busy_us += (busy_us as f64 - self.mean_busy_us) / self.ticks as f64;
+    }
+
+    /// Gives the record as one line, for the end of a run.
+    pub fn report(&self) -> String {
+        if self.ticks == 0 {
+            return "no cycles ran".to_string();
+        }
+        format!(
+            "{} cycles of {} µs, {} missed; lateness mean {:.0} µs, worst {} µs; busy mean {:.0} µs, worst {} µs; <100 µs {}, <1 ms {}, >=1 ms {}",
+            self.ticks,
+            self.step_us,
+            self.missed,
+            self.mean_late_us,
+            self.max_late_us,
+            self.mean_busy_us,
+            self.max_busy_us,
+            self.late_under_100us,
+            self.late_under_1ms,
+            self.late_over_1ms
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +248,12 @@ pub struct TaskFactory {
     creators: HashMap<String, TaskCreator>,
 }
 
+impl Default for TaskFactory {
+    fn default() -> TaskFactory {
+        TaskFactory::new()
+    }
+}
+
 impl TaskFactory {
     pub fn new() -> Self {
         TaskFactory {
@@ -155,7 +265,10 @@ impl TaskFactory {
         self.creators.insert(task_type.to_string(), creator);
     }
 
-    pub fn create_task(&self, config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
+    pub fn create_task(
+        &self,
+        config: TaskConfig,
+    ) -> Result<Box<dyn SimulationTask>, FrameworkError> {
         let task_type_str = match &config {
             TaskConfig::Fmu(_) => "Fmu",
             TaskConfig::Gpio(_) => "Gpio",
@@ -169,48 +282,180 @@ impl TaskFactory {
         if let Some(creator) = self.creators.get(task_type_str) {
             creator(config)
         } else {
-            Err(FrameworkError::ConfigurationError(format!("Unknown task type: {}", task_type_str)))
+            Err(FrameworkError::ConfigurationError(format!(
+                "Unknown task type: {}",
+                task_type_str
+            )))
         }
     }
 }
 
+/// The ABI of a model that carries several named signals (REQ-FMU-SIGNALS).
+///
+/// A model is a dynamic library. It either exports the legacy `do_step(f64) -> f64`, which gives
+/// one output for the absolute time of the step, or the named-signal symbols that follow. The
+/// framework prefers the named ones, because a plant has several states and a link carries all of
+/// them in one frame:
+///
+/// ```text
+/// fmu_inputs(buffer: *mut u8, length: usize) -> usize   the names, one per line
+/// fmu_outputs(buffer: *mut u8, length: usize) -> usize  the names, one per line
+/// fmu_set_input(name: *const c_char, value: f64)        a name the model does not know is ignored
+/// fmu_get_output(name: *const c_char) -> f64            a name the model does not know gives NaN
+/// fmu_step(step_seconds: f64)                           advances the model by one step
+/// ```
+///
+/// A call to `fmu_inputs` or `fmu_outputs` with a null buffer gives the length the list needs, so a
+/// model never has to allocate for the caller.
 pub struct FmuTask {
     name: String,
     inputs: HashMap<String, f64>,
     outputs: HashMap<String, f64>,
     _library: Library, // Store the library to keep it in scope
-    do_step_fn: Symbol<'static, unsafe extern "C" fn(f64) -> f64>,
+    do_step_fn: Option<Symbol<'static, unsafe extern "C" fn(f64) -> f64>>,
+    step_fn: Option<Symbol<'static, unsafe extern "C" fn(f64)>>,
+    set_fn: Option<Symbol<'static, unsafe extern "C" fn(*const std::os::raw::c_char, f64)>>,
+    get_fn: Option<Symbol<'static, unsafe extern "C" fn(*const std::os::raw::c_char) -> f64>>,
+    last_time: Duration,
     parameters: HashMap<String, Parameter>,
+}
+
+/// Reads the names that a model lists through `fmu_inputs` or `fmu_outputs`.
+///
+/// # Safety
+/// The symbol must implement the listing part of the ABI of [`FmuTask`].
+unsafe fn fmu_names(
+    list: &Symbol<'static, unsafe extern "C" fn(*mut u8, usize) -> usize>,
+) -> Vec<String> {
+    let length = list(std::ptr::null_mut(), 0);
+    if length == 0 {
+        return Vec::new();
+    }
+    let mut buffer = vec![0u8; length];
+    let written = list(buffer.as_mut_ptr(), buffer.len());
+    buffer.truncate(written.min(buffer.len()));
+    String::from_utf8_lossy(&buffer)
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
 }
 
 impl FmuTask {
     pub fn new(name: String, path: String) -> Result<Self, FrameworkError> {
-        println!("FmuTask::new: Attempting to load library from path: {}", path);
-        let library = unsafe { Library::new(path.clone()).map_err(|e| FrameworkError::LibloadingError(e.to_string()))? };
-        println!("FmuTask::new: Library loaded successfully.");
-        let do_step_fn_raw: Symbol<unsafe extern "C" fn(f64) -> f64> = unsafe { 
-            library.get(b"do_step").map_err(|e| FrameworkError::LibloadingError(e.to_string()))?
+        logln!(
+            "FmuTask::new: Attempting to load library from path: {}",
+            path
+        );
+        let library = unsafe {
+            Library::new(path.clone())
+                .map_err(|e| FrameworkError::LibloadingError(e.to_string()))?
         };
-
-        // SAFETY: This transmute is safe because `library` is moved into `self`,
-        // ensuring it lives as long as `do_step_fn`.
-        let do_step_fn = unsafe { std::mem::transmute(do_step_fn_raw) };
-
-        let mut inputs = HashMap::new();
-        inputs.insert("input_var".to_string(), 0.0);
-
-        let mut outputs = HashMap::new();
-        outputs.insert("output_var".to_string(), 0.0);
+        logln!("FmuTask::new: Library loaded successfully.");
 
         let mut parameters = HashMap::new();
         parameters.insert("gain".to_string(), Parameter::Float(1.0));
 
-        Ok(FmuTask { 
+        // A named-signal model keeps its state inside the library and takes one step of time at a
+        // time; the legacy model computes one output from the absolute time of the step.
+        let step_fn = unsafe {
+            library
+                .get::<unsafe extern "C" fn(f64)>(b"fmu_step")
+                .ok()
+                .map(|symbol| std::mem::transmute(symbol))
+        };
+        let outputs_list = unsafe {
+            library
+                .get::<unsafe extern "C" fn(*mut u8, usize) -> usize>(b"fmu_outputs")
+                .ok()
+                .map(|symbol| std::mem::transmute(symbol))
+        };
+
+        if let (Some(step_fn), Some(outputs_list)) = (step_fn, outputs_list) {
+            let output_names = unsafe { fmu_names(&outputs_list) };
+            if output_names.is_empty() {
+                return Err(FrameworkError::LibloadingError(format!(
+                    "the model {path} names no output"
+                )));
+            }
+            let set_fn = unsafe {
+                library
+                    .get::<unsafe extern "C" fn(*const std::os::raw::c_char, f64)>(b"fmu_set_input")
+                    .ok()
+                    .map(|symbol| std::mem::transmute(symbol))
+            };
+            let get_fn = unsafe {
+                library
+                    .get::<unsafe extern "C" fn(*const std::os::raw::c_char) -> f64>(
+                        b"fmu_get_output",
+                    )
+                    .ok()
+                    .map(|symbol| std::mem::transmute(symbol))
+            };
+            if get_fn.is_none() {
+                return Err(FrameworkError::LibloadingError(format!(
+                    "the model {path} names its outputs but has no fmu_get_output"
+                )));
+            }
+            let input_names = unsafe {
+                library
+                    .get::<unsafe extern "C" fn(*mut u8, usize) -> usize>(b"fmu_inputs")
+                    .ok()
+                    .map(|symbol| std::mem::transmute(symbol))
+            }
+            .map(|list| unsafe { fmu_names(&list) })
+            .unwrap_or_default();
+
+            let mut inputs = HashMap::new();
+            for input in &input_names {
+                inputs.insert(input.clone(), 0.0);
+            }
+            let mut outputs = HashMap::new();
+            for output in &output_names {
+                outputs.insert(output.clone(), f64::NAN);
+            }
+            logln!(
+                "FmuTask::new: {} carries {} inputs and {} outputs.",
+                name,
+                inputs.len(),
+                outputs.len()
+            );
+            return Ok(FmuTask {
+                name,
+                inputs,
+                outputs,
+                _library: library,
+                do_step_fn: None,
+                step_fn: Some(step_fn),
+                set_fn,
+                get_fn,
+                last_time: Duration::from_secs(0),
+                parameters,
+            });
+        }
+
+        let do_step_fn = unsafe {
+            library
+                .get::<unsafe extern "C" fn(f64) -> f64>(b"do_step")
+                .map_err(|e| FrameworkError::LibloadingError(e.to_string()))
+                .map(|symbol| std::mem::transmute(symbol))?
+        };
+
+        let mut inputs = HashMap::new();
+        inputs.insert("input_var".to_string(), 0.0);
+        let mut outputs = HashMap::new();
+        outputs.insert("output_var".to_string(), 0.0);
+
+        Ok(FmuTask {
             name,
             inputs,
             outputs,
             _library: library,
-            do_step_fn,
+            do_step_fn: Some(do_step_fn),
+            step_fn: None,
+            set_fn: None,
+            get_fn: None,
+            last_time: Duration::from_secs(0),
             parameters,
         })
     }
@@ -219,10 +464,39 @@ impl FmuTask {
 #[async_trait]
 impl SimulationTask for FmuTask {
     async fn execute(&mut self, current_time: Duration) -> Result<(), FrameworkError> {
-        println!("  Executing FMU Task {}: {:?}", self.name, current_time);
-        let output = unsafe { (self.do_step_fn)(current_time.as_secs_f64()) };
-        if let Some(output_val) = self.outputs.get_mut("output_var") {
-            *output_val = output;
+        logln!("  Executing FMU Task {}: {:?}", self.name, current_time);
+        if let Some(step_fn) = &self.step_fn {
+            // Hand every input to the model before it steps, then read every output back: the two
+            // halves of the ABI are symmetric, and a model that names an output must answer for it.
+            if let Some(set_fn) = &self.set_fn {
+                for (name, value) in &self.inputs {
+                    let Ok(name) = std::ffi::CString::new(name.as_str()) else {
+                        continue;
+                    };
+                    unsafe { set_fn(name.as_ptr(), *value) };
+                }
+            }
+            let step = current_time.saturating_sub(self.last_time);
+            self.last_time = current_time;
+            unsafe { step_fn(step.as_secs_f64()) };
+            if let Some(get_fn) = &self.get_fn {
+                let names: Vec<String> = self.outputs.keys().cloned().collect();
+                for name in names {
+                    let Ok(c_name) = std::ffi::CString::new(name.as_str()) else {
+                        continue;
+                    };
+                    let value = unsafe { get_fn(c_name.as_ptr()) };
+                    self.outputs.insert(name, value);
+                }
+            }
+            return Ok(());
+        }
+
+        if let Some(do_step_fn) = &self.do_step_fn {
+            let output = unsafe { do_step_fn(current_time.as_secs_f64()) };
+            if let Some(output_val) = self.outputs.get_mut("output_var") {
+                *output_val = output;
+            }
         }
         Ok(())
     }
@@ -354,23 +628,33 @@ impl SimulationTask for GpioTask {
                 if let Parameter::String(s) = value {
                     // Attempt to parse the string back into a Vec<u8>
                     // This is a simplified parsing and might need more robust error handling
-                    let parsed_pins: Result<Vec<u8>, _> = s.trim_matches(|c| c == '[' || c == ']')
-                                                          .split(',')
-                                                          .map(|s| s.trim().parse::<u8>())
-                                                          .collect();
+                    let parsed_pins: Result<Vec<u8>, _> = s
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .map(|s| s.trim().parse::<u8>())
+                        .collect();
                     match parsed_pins {
                         Ok(pins) => {
                             self.pins = pins;
-                            self.parameters.insert(name.to_string(), Parameter::String(s));
+                            self.parameters
+                                .insert(name.to_string(), Parameter::String(s));
                             Ok(())
-                        },
-                        Err(_) => Err(FrameworkError::TaskExecutionError(format!("Invalid value for pins parameter: {}", s))),
+                        }
+                        Err(_) => Err(FrameworkError::TaskExecutionError(format!(
+                            "Invalid value for pins parameter: {}",
+                            s
+                        ))),
                     }
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Pins parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Pins parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
-            _ => Err(FrameworkError::TaskExecutionError(format!("Parameter '{}' not found for GPIO task '{}'.", name, self.name))),
+            }
+            _ => Err(FrameworkError::TaskExecutionError(format!(
+                "Parameter '{}' not found for GPIO task '{}'.",
+                name, self.name
+            ))),
         }
     }
 }
@@ -378,54 +662,187 @@ impl SimulationTask for GpioTask {
 #[async_trait]
 impl IoTask for GpioTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    GPIO Task {} initialized for pins: {:?}", self.name, self.pins);
+        println!(
+            "    GPIO Task {} initialized for pins: {:?}",
+            self.name, self.pins
+        );
         Ok(())
     }
     async fn read_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    GPIO Task {} reading inputs from pins: {:?}", self.name, self.pins);
+        println!(
+            "    GPIO Task {} reading inputs from pins: {:?}",
+            self.name, self.pins
+        );
         // Simulate reading GPIO pins
         Ok(())
     }
     async fn write_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    GPIO Task {} writing outputs to pins: {:?}", self.name, self.pins);
+        println!(
+            "    GPIO Task {} writing outputs to pins: {:?}",
+            self.name, self.pins
+        );
         // Simulate writing to GPIO pins
         Ok(())
     }
 }
 
-// Placeholder for Serial Communication Task
+/// A byte stream that a link uses: a serial port, or a pseudo-terminal for a bench without hardware.
+trait Link: std::io::Read + std::io::Write + Send {}
+impl<T: std::io::Read + std::io::Write + Send> Link for T {}
+
+/// Opens a pseudo-terminal in raw mode, for a bench that has no serial device.
+///
+/// A pseudo-terminal has no baud rate, and the serial layer of macOS therefore refuses to open one
+/// (it sets the rate with an ioctl that a pseudo-terminal does not answer). The bytes of the link
+/// do not need a rate when both ends are programs on one machine, so the fallback opens the same
+/// path as a plain file and puts it in raw mode itself.
+fn open_raw(path: &str) -> Result<std::fs::File, std::io::Error> {
+    use std::os::unix::io::FromRawFd;
+    let name = std::ffi::CString::new(path)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a path with a nul"))?;
+    // SAFETY: the path is a C string that lives through the call, and the flags are the ones that a
+    // terminal needs: read and write, no controlling terminal, and a read that returns instead of
+    // waiting.
+    let fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor that no other value owns yet.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    // SAFETY: `termios` is a plain struct that `tcgetattr` fills, and `cfmakeraw` and `tcsetattr`
+    // only read it and write the same descriptor.
+    unsafe {
+        let mut termios: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut termios) == 0 {
+            termios.c_cflag |= libc::CREAD | libc::CLOCAL;
+            libc::cfmakeraw(&mut termios);
+            let _ = libc::tcsetattr(fd, libc::TCSANOW, &termios);
+        }
+    }
+    Ok(file)
+}
+
+/// Refuses the fallback where no pseudo-terminal exists.
+#[cfg(not(unix))]
+fn open_raw(_path: &str) -> Result<std::fs::File, std::io::Error> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no pseudo-terminal on this platform",
+    ))
+}
+
+/// A serial link that carries one frame per step (REQ-HIL-LINK).
+///
+/// The task writes one frame for each step, with the input of each signal that the configuration
+/// names, and it reads each whole frame that arrives. A task with no signal relays nothing, and it
+/// opens no port: the configuration of a plant that only simulates needs none.
 pub struct SerialTask {
     name: String,
     inputs: HashMap<String, f64>,
     outputs: HashMap<String, f64>,
     port: String,
     baud_rate: u32,
+    signals: Vec<String>,
+    read_signals: Vec<String>,
+    // A port is not `Sync`, and the loop holds every task behind a shared reference, so the port
+    // sits in a mutex. Each step takes it for one short read with a 5 ms timeout and one write.
+    link: Option<std::sync::Mutex<Box<dyn Link>>>,
+    decoder: Decoder,
+    seq: u32,
+    started: std::time::Instant,
+    tx_frames: u64,
+    tx_errors: u64,
     parameters: HashMap<String, Parameter>,
 }
 
 impl SerialTask {
     pub fn new(name: String, port: String, baud_rate: u32) -> Self {
+        SerialTask::with_signals(name, port, baud_rate, Vec::new())
+    }
+
+    /// Gives the link with the order of the signals of its frames.
+    pub fn with_signals(name: String, port: String, baud_rate: u32, signals: Vec<String>) -> Self {
+        SerialTask::with_read_signals(name, port, baud_rate, signals, Vec::new())
+    }
+
+    /// Gives the link with the order of the signals that it writes and the ones that it reads.
+    pub fn with_read_signals(
+        name: String,
+        port: String,
+        baud_rate: u32,
+        signals: Vec<String>,
+        read_signals: Vec<String>,
+    ) -> Self {
         let mut parameters = HashMap::new();
         parameters.insert("port".to_string(), Parameter::String(port.clone()));
-        parameters.insert("baud_rate".to_string(), Parameter::Integer(baud_rate as i64));
+        parameters.insert(
+            "baud_rate".to_string(),
+            Parameter::Integer(baud_rate as i64),
+        );
+        let read_signals = if read_signals.is_empty() {
+            signals.clone()
+        } else {
+            read_signals
+        };
+        let mut outputs = HashMap::new();
+        for signal in &read_signals {
+            outputs.insert(signal.clone(), 0.0);
+        }
+        for name in ["rx_frames", "rx_errors", "age_ms", "tx_frames"] {
+            outputs.insert(name.to_string(), 0.0);
+        }
         SerialTask {
             name,
             inputs: HashMap::new(),
-            outputs: HashMap::new(),
+            outputs,
             port,
             baud_rate,
+            signals,
+            read_signals,
+            link: None,
+            decoder: Decoder::new(),
+            seq: 0,
+            started: std::time::Instant::now(),
+            tx_frames: 0,
+            tx_errors: 0,
             parameters,
         }
+    }
+
+    /// Gives the bytes that the link writes, or `None` when the configuration names no signal.
+    fn frame_bytes(&mut self, t_us: u32) -> Result<Option<Vec<u8>>, FrameworkError> {
+        if self.signals.is_empty() {
+            return Ok(None);
+        }
+        let values: Vec<f32> = self
+            .signals
+            .iter()
+            .map(|name| self.inputs.get(name).copied().unwrap_or(0.0) as f32)
+            .collect();
+        let frame = Frame {
+            seq: self.seq,
+            t_us,
+            kind: KIND_STATE,
+            flags: 0,
+            values,
+        };
+        let bytes = frame.encode().map_err(FrameworkError::TaskExecutionError)?;
+        self.seq = self.seq.wrapping_add(1);
+        Ok(Some(bytes))
     }
 }
 
 #[async_trait]
 impl SimulationTask for SerialTask {
     async fn execute(&mut self, _current_time: Duration) -> Result<(), FrameworkError> {
-        println!("  Executing Serial Task {}", self.name);
-        let _ = <Self as IoTask>::read_io(self).await?;
-        // Process inputs if any
-        let _ = <Self as IoTask>::write_io(self).await?;
+        // The loop reads each I/O task before the graph runs and writes each after it, so the link
+        // keeps one read and one write for each step.
+        logln!("  Executing Serial Task {}", self.name);
         Ok(())
     }
 
@@ -470,22 +887,31 @@ impl SimulationTask for SerialTask {
             "port" => {
                 if let Parameter::String(s) = value {
                     self.port = s.clone();
-                    self.parameters.insert(name.to_string(), Parameter::String(s));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::String(s));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Port parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Port parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
+            }
             "baud_rate" => {
                 if let Parameter::Integer(i) = value {
                     self.baud_rate = i as u32;
-                    self.parameters.insert(name.to_string(), Parameter::Integer(i));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::Integer(i));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Baud rate parameter expects an integer value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Baud rate parameter expects an integer value.".to_string(),
+                    ))
                 }
-            },
-            _ => Err(FrameworkError::TaskExecutionError(format!("Parameter '{}' not found for Serial task '{}'.", name, self.name))),
+            }
+            _ => Err(FrameworkError::TaskExecutionError(format!(
+                "Parameter '{}' not found for Serial task '{}'.",
+                name, self.name
+            ))),
         }
     }
 }
@@ -493,17 +919,138 @@ impl SimulationTask for SerialTask {
 #[async_trait]
 impl IoTask for SerialTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Serial Task {} initialized for port {} at {} baud.", self.name, self.port, self.baud_rate);
+        if self.signals.is_empty() && self.read_signals.is_empty() {
+            logln!(
+                "    Serial Task {} names no signal; it relays nothing.",
+                self.name
+            );
+            return Ok(());
+        }
+        let link: Box<dyn Link> = match serialport::new(&self.port, self.baud_rate)
+            .timeout(std::time::Duration::from_millis(5))
+            .open()
+        {
+            Ok(port) => Box::new(port),
+            Err(serial_error) => match open_raw(&self.port) {
+                Ok(file) => {
+                    logln!(
+                        "    Serial Task {} opened {} as a raw stream: a pseudo-terminal has no rate.",
+                        self.name,
+                        self.port
+                    );
+                    Box::new(file)
+                }
+                Err(_) => {
+                    return Err(FrameworkError::TaskExecutionError(format!(
+                        "Serial Task {} cannot open {}: {serial_error}",
+                        self.name, self.port
+                    )))
+                }
+            },
+        };
+        self.link = Some(std::sync::Mutex::new(link));
+        logln!(
+            "    Serial Task {} opened {} at {} baud with {} signals.",
+            self.name,
+            self.port,
+            self.baud_rate,
+            self.signals.len()
+        );
         Ok(())
     }
+
     async fn read_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Serial Task {} reading inputs from port {}.", self.name, self.port);
-        // Simulate reading serial data
+        if self.read_signals.is_empty() {
+            logln!(
+                "    Serial Task {} reading inputs from port {}.",
+                self.name,
+                self.port
+            );
+            return Ok(());
+        }
+        let mut received = Vec::new();
+        if let Some(link) = self.link.as_ref() {
+            let mut link = link.lock().map_err(|_| {
+                FrameworkError::TaskExecutionError(format!(
+                    "Serial Task {} lost its port lock.",
+                    self.name
+                ))
+            })?;
+            let mut buffer = [0u8; 256];
+            loop {
+                match link.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => received.extend_from_slice(&buffer[..count]),
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(FrameworkError::IoError(e)),
+                }
+            }
+        }
+        for frame in self.decoder.push(&received) {
+            if frame.values.len() != self.read_signals.len() {
+                continue;
+            }
+            for (name, value) in self.read_signals.iter().zip(frame.values.iter()) {
+                self.outputs.insert(name.clone(), f64::from(*value));
+            }
+        }
+        let counters = self.decoder.counters();
+        self.outputs
+            .insert("rx_frames".to_string(), counters.frames as f64);
+        self.outputs.insert(
+            "rx_errors".to_string(),
+            (counters.crc_errors + counters.resyncs) as f64,
+        );
+        self.outputs.insert(
+            "age_ms".to_string(),
+            self.decoder
+                .age()
+                .map(|age| age.as_secs_f64() * 1000.0)
+                .unwrap_or(f64::MAX),
+        );
+        self.outputs
+            .insert("tx_frames".to_string(), self.tx_frames as f64);
         Ok(())
     }
+
     async fn write_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Serial Task {} writing outputs to port {}.", self.name, self.port);
-        // Simulate writing serial data
+        if self.signals.is_empty() {
+            logln!(
+                "    Serial Task {} writing outputs to port {}.",
+                self.name,
+                self.port
+            );
+            return Ok(());
+        }
+        let t_us = self.started.elapsed().as_micros() as u32;
+        let bytes = match self.frame_bytes(t_us)? {
+            Some(bytes) => bytes,
+            None => return Ok(()),
+        };
+        if let Some(link) = self.link.as_ref() {
+            let mut link = link.lock().map_err(|_| {
+                FrameworkError::TaskExecutionError(format!(
+                    "Serial Task {} lost its port lock.",
+                    self.name
+                ))
+            })?;
+            match link.write_all(&bytes) {
+                Ok(()) => {
+                    self.tx_frames = self.tx_frames.wrapping_add(1);
+                    logln!(
+                        "    Serial Task {} wrote frame {} ({} bytes).",
+                        self.name,
+                        self.seq.wrapping_sub(1),
+                        bytes.len()
+                    );
+                }
+                Err(e) => {
+                    self.tx_errors = self.tx_errors.wrapping_add(1);
+                    eprintln!("Serial Task {} cannot write: {e}", self.name);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -522,8 +1069,14 @@ pub struct UdpTask {
 impl UdpTask {
     pub fn new(name: String, local_addr: String, remote_addr: String) -> Self {
         let mut parameters = HashMap::new();
-        parameters.insert("local_addr".to_string(), Parameter::String(local_addr.clone()));
-        parameters.insert("remote_addr".to_string(), Parameter::String(remote_addr.clone()));
+        parameters.insert(
+            "local_addr".to_string(),
+            Parameter::String(local_addr.clone()),
+        );
+        parameters.insert(
+            "remote_addr".to_string(),
+            Parameter::String(remote_addr.clone()),
+        );
         UdpTask {
             name,
             inputs: HashMap::new(),
@@ -587,22 +1140,31 @@ impl SimulationTask for UdpTask {
             "local_addr" => {
                 if let Parameter::String(s) = value {
                     self.local_addr = s.clone();
-                    self.parameters.insert(name.to_string(), Parameter::String(s));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::String(s));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Local address parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Local address parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
+            }
             "remote_addr" => {
                 if let Parameter::String(s) = value {
                     self.remote_addr = s.clone();
-                    self.parameters.insert(name.to_string(), Parameter::String(s));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::String(s));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Remote address parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Remote address parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
-            _ => Err(FrameworkError::TaskExecutionError(format!("Parameter '{}' not found for UDP task '{}'.", name, self.name))),
+            }
+            _ => Err(FrameworkError::TaskExecutionError(format!(
+                "Parameter '{}' not found for UDP task '{}'.",
+                name, self.name
+            ))),
         }
     }
 }
@@ -610,10 +1172,18 @@ impl SimulationTask for UdpTask {
 #[async_trait]
 impl IoTask for UdpTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
-        let socket = tokio::net::UdpSocket::bind(&self.local_addr).await.map_err(|e| FrameworkError::IoError(e))?;
-        socket.connect(&self.remote_addr).await.map_err(|e| FrameworkError::IoError(e))?;
+        let socket = tokio::net::UdpSocket::bind(&self.local_addr)
+            .await
+            .map_err(FrameworkError::IoError)?;
+        socket
+            .connect(&self.remote_addr)
+            .await
+            .map_err(FrameworkError::IoError)?;
         self.socket = Some(socket);
-        println!("    UDP Task {} initialized and bound to {}.", self.name, self.local_addr);
+        println!(
+            "    UDP Task {} initialized and bound to {}.",
+            self.name, self.local_addr
+        );
         Ok(())
     }
 
@@ -623,16 +1193,19 @@ impl IoTask for UdpTask {
             match socket.try_recv(&mut buf) {
                 Ok(len) => {
                     let received_data = &buf[..len];
-                    println!("    UDP Task {} received {} bytes: {:?}", self.name, len, received_data);
+                    println!(
+                        "    UDP Task {} received {} bytes: {:?}",
+                        self.name, len, received_data
+                    );
                     // Assuming the received data is a f64 for now
                     if len >= 8 {
                         let value = f64::from_be_bytes(buf[..8].try_into().unwrap());
                         self.outputs.insert("udp_output".to_string(), value);
                     }
-                },
+                }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     // No data available to read
-                },
+                }
                 Err(e) => {
                     return Err(FrameworkError::IoError(e));
                 }
@@ -647,7 +1220,7 @@ impl IoTask for UdpTask {
             match self.socket.as_ref().unwrap().send(&data).await {
                 Ok(_) => {
                     println!("    UDP Task {} sent value: {}", self.name, value);
-                },
+                }
                 Err(e) => {
                     return Err(FrameworkError::IoError(e));
                 }
@@ -669,12 +1242,23 @@ pub struct AnalogTask {
 }
 
 impl AnalogTask {
-    pub fn new(name: String, channels: Vec<u8>, is_input: bool, sampling_rate_hz: Option<u32>) -> Self {
+    pub fn new(
+        name: String,
+        channels: Vec<u8>,
+        is_input: bool,
+        sampling_rate_hz: Option<u32>,
+    ) -> Self {
         let mut parameters = HashMap::new();
-        parameters.insert("channels".to_string(), Parameter::String(format!("{:?}", channels)));
+        parameters.insert(
+            "channels".to_string(),
+            Parameter::String(format!("{:?}", channels)),
+        );
         parameters.insert("is_input".to_string(), Parameter::Boolean(is_input));
         if let Some(rate) = sampling_rate_hz {
-            parameters.insert("sampling_rate_hz".to_string(), Parameter::Integer(rate as i64));
+            parameters.insert(
+                "sampling_rate_hz".to_string(),
+                Parameter::Integer(rate as i64),
+            );
         }
         AnalogTask {
             name,
@@ -742,46 +1326,63 @@ impl SimulationTask for AnalogTask {
                 if let Parameter::String(s) = value {
                     // Attempt to parse the string back into a Vec<u8>
                     // This is a simplified parsing and might need more robust error handling
-                    let parsed_channels: Result<Vec<u8>, _> = s.trim_matches(|c| c == '[' || c == ']')
-                                                              .split(',')
-                                                              .filter(|s| !s.is_empty())
-                                                              .map(|s| s.trim().parse::<u8>())
-                                                              .collect();
+                    let parsed_channels: Result<Vec<u8>, _> = s
+                        .trim_matches(|c| c == '[' || c == ']')
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.trim().parse::<u8>())
+                        .collect();
                     match parsed_channels {
                         Ok(channels) => {
                             self.channels = channels;
-                            self.parameters.insert(name.to_string(), Parameter::String(s));
+                            self.parameters
+                                .insert(name.to_string(), Parameter::String(s));
                             Ok(())
-                        },
-                        Err(_) => Err(FrameworkError::TaskExecutionError(format!("Invalid value for channels parameter: {}", s))),
+                        }
+                        Err(_) => Err(FrameworkError::TaskExecutionError(format!(
+                            "Invalid value for channels parameter: {}",
+                            s
+                        ))),
                     }
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Channels parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Channels parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
+            }
             "is_input" => {
                 if let Parameter::Boolean(b) = value {
                     self.is_input = b;
-                    self.parameters.insert(name.to_string(), Parameter::Boolean(b));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::Boolean(b));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Is input parameter expects a boolean value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Is input parameter expects a boolean value.".to_string(),
+                    ))
                 }
-            },
+            }
             "sampling_rate_hz" => {
                 if let Parameter::Integer(i) = value {
                     self.sampling_rate_hz = Some(i as u32);
-                    self.parameters.insert(name.to_string(), Parameter::Integer(i));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::Integer(i));
                     Ok(())
                 } else if let Parameter::Float(f) = value {
                     self.sampling_rate_hz = Some(f as u32);
-                    self.parameters.insert(name.to_string(), Parameter::Float(f));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::Float(f));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Sampling rate parameter expects an integer or float value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Sampling rate parameter expects an integer or float value.".to_string(),
+                    ))
                 }
-            },
-            _ => Err(FrameworkError::TaskExecutionError(format!("Parameter '{}' not found for Analog task '{}'.", name, self.name))),
+            }
+            _ => Err(FrameworkError::TaskExecutionError(format!(
+                "Parameter '{}' not found for Analog task '{}'.",
+                name, self.name
+            ))),
         }
     }
 }
@@ -789,16 +1390,25 @@ impl SimulationTask for AnalogTask {
 #[async_trait]
 impl IoTask for AnalogTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Analog Task {} initialized for channels: {:?}. Is input: {}.", self.name, self.channels, self.is_input);
+        println!(
+            "    Analog Task {} initialized for channels: {:?}. Is input: {}.",
+            self.name, self.channels, self.is_input
+        );
         Ok(())
     }
     async fn read_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Analog Task {} reading inputs from channels: {:?}", self.name, self.channels);
+        println!(
+            "    Analog Task {} reading inputs from channels: {:?}",
+            self.name, self.channels
+        );
         // Simulate reading analog data
         Ok(())
     }
     async fn write_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Analog Task {} writing outputs to channels: {:?}", self.name, self.channels);
+        println!(
+            "    Analog Task {} writing outputs to channels: {:?}",
+            self.name, self.channels
+        );
         // Simulate writing analog data
         Ok(())
     }
@@ -817,7 +1427,10 @@ pub struct ModbusTcpTask {
 impl ModbusTcpTask {
     pub fn new(name: String, ip_address: String, port: u16) -> Self {
         let mut parameters = HashMap::new();
-        parameters.insert("ip_address".to_string(), Parameter::String(ip_address.clone()));
+        parameters.insert(
+            "ip_address".to_string(),
+            Parameter::String(ip_address.clone()),
+        );
         parameters.insert("port".to_string(), Parameter::Integer(port as i64));
         ModbusTcpTask {
             name,
@@ -880,22 +1493,31 @@ impl SimulationTask for ModbusTcpTask {
             "ip_address" => {
                 if let Parameter::String(s) = value {
                     self.ip_address = s.clone();
-                    self.parameters.insert(name.to_string(), Parameter::String(s));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::String(s));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("IP address parameter expects a string value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "IP address parameter expects a string value.".to_string(),
+                    ))
                 }
-            },
+            }
             "port" => {
                 if let Parameter::Integer(i) = value {
                     self.port = i as u16;
-                    self.parameters.insert(name.to_string(), Parameter::Integer(i));
+                    self.parameters
+                        .insert(name.to_string(), Parameter::Integer(i));
                     Ok(())
                 } else {
-                    Err(FrameworkError::TaskExecutionError("Port parameter expects an integer value.".to_string()))
+                    Err(FrameworkError::TaskExecutionError(
+                        "Port parameter expects an integer value.".to_string(),
+                    ))
                 }
-            },
-            _ => Err(FrameworkError::TaskExecutionError(format!("Parameter '{}' not found for Modbus TCP task '{}'.", name, self.name))),
+            }
+            _ => Err(FrameworkError::TaskExecutionError(format!(
+                "Parameter '{}' not found for Modbus TCP task '{}'.",
+                name, self.name
+            ))),
         }
     }
 }
@@ -903,7 +1525,10 @@ impl SimulationTask for ModbusTcpTask {
 #[async_trait]
 impl IoTask for ModbusTcpTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
-        println!("    Modbus TCP Task {} initialized for {}:{}.", self.name, self.ip_address, self.port);
+        println!(
+            "    Modbus TCP Task {} initialized for {}:{}.",
+            self.name, self.ip_address, self.port
+        );
         Ok(())
     }
     async fn read_io(&mut self) -> Result<(), FrameworkError> {
@@ -994,8 +1619,9 @@ impl SimulationTask for CustomTask {
 impl warp::reject::Reject for FrameworkError {}
 
 // Represents the type of dependency between tasks
+#[derive(Clone)]
 pub enum DependencyType {
-    Direct(String), // Direct data flow, e.g., "output_to_input"
+    Direct(String),      // Direct data flow, e.g., "output_to_input"
     MemoryBlock(String), // Introduces a one-step delay, breaking causality
 }
 
@@ -1003,6 +1629,12 @@ pub enum DependencyType {
 pub struct SimulationGraph {
     graph: DiGraph<Arc<RwLock<Box<dyn SimulationTask>>>, DependencyType>,
     task_indices: HashMap<String, NodeIndex>,
+}
+
+impl Default for SimulationGraph {
+    fn default() -> SimulationGraph {
+        SimulationGraph::new()
+    }
 }
 
 impl SimulationGraph {
@@ -1013,17 +1645,51 @@ impl SimulationGraph {
         }
     }
 
-    pub fn add_task(&mut self, name: String, task: Arc<RwLock<Box<dyn SimulationTask>>>) -> NodeIndex {
+    pub fn add_task(
+        &mut self,
+        name: String,
+        task: Arc<RwLock<Box<dyn SimulationTask>>>,
+    ) -> NodeIndex {
         let index = self.graph.add_node(task);
         self.task_indices.insert(name, index);
         index
     }
 
-    pub fn add_dependency(&mut self, from_task_name: &str, to_task_name: &str, dep_type: DependencyType) -> Result<(), FrameworkError> {
-        let &from_index = self.task_indices.get(from_task_name).ok_or(FrameworkError::GraphError(format!("Task {} not found", from_task_name)))?;
-        let &to_index = self.task_indices.get(to_task_name).ok_or(FrameworkError::GraphError(format!("Task {} not found", to_task_name)))?;
+    pub fn add_dependency(
+        &mut self,
+        from_task_name: &str,
+        to_task_name: &str,
+        dep_type: DependencyType,
+    ) -> Result<(), FrameworkError> {
+        let &from_index =
+            self.task_indices
+                .get(from_task_name)
+                .ok_or(FrameworkError::GraphError(format!(
+                    "Task {} not found",
+                    from_task_name
+                )))?;
+        let &to_index = self
+            .task_indices
+            .get(to_task_name)
+            .ok_or(FrameworkError::GraphError(format!(
+                "Task {} not found",
+                to_task_name
+            )))?;
         self.graph.add_edge(from_index, to_index, dep_type);
         Ok(())
+    }
+
+    /// Gives the dependencies that leave `node`, with the index of their target.
+    pub fn successors(&self, node: NodeIndex) -> Vec<(NodeIndex, DependencyType)> {
+        use petgraph::Direction;
+        self.graph
+            .neighbors_directed(node, Direction::Outgoing)
+            .filter_map(|target| {
+                self.graph
+                    .find_edge(node, target)
+                    .map(|edge| (target, self.graph[edge].clone()))
+            })
+            .collect()
     }
 
     pub fn get_execution_order(&self) -> Result<Vec<NodeIndex>, FrameworkError> {
@@ -1038,7 +1704,7 @@ impl SimulationGraph {
             match &self.graph[edge_idx] {
                 DependencyType::Direct(_) => {
                     graph_for_toposort.add_edge(u, v, ());
-                },
+                }
                 DependencyType::MemoryBlock(_) => {
                     // Ignore memory block dependencies for topological sort
                 }
@@ -1047,7 +1713,10 @@ impl SimulationGraph {
 
         match toposort(&graph_for_toposort, None) {
             Ok(order) => Ok(order),
-            Err(e) => Err(FrameworkError::GraphError(format!("Causal loop detected that cannot be resolved by memory blocks: {:?}", e.node_id()))),
+            Err(e) => Err(FrameworkError::GraphError(format!(
+                "Causal loop detected that cannot be resolved by memory blocks: {:?}",
+                e.node_id()
+            ))),
         }
     }
 }
@@ -1071,7 +1740,14 @@ pub struct SerialConfig {
     name: String,
     port: String,
     baud_rate: u32,
-    // Add other Serial specific configurations here
+    /// The order of the signals in each frame that the task writes (REQ-HIL-LINK). A link without
+    /// signals writes nothing.
+    #[serde(default)]
+    signals: Vec<String>,
+    /// The order of the signals in each frame that the task reads (REQ-HIL-LINK). Empty means that
+    /// the link reads the frames it writes, which is the case of a symmetric link.
+    #[serde(default)]
+    read_signals: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1147,7 +1823,9 @@ fn create_fmu_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, Framew
     if let TaskConfig::Fmu(cfg) = config {
         Ok(Box::new(FmuTask::new(cfg.name, cfg.path)?))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for FMU task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for FMU task".to_string(),
+        ))
     }
 }
 
@@ -1155,39 +1833,68 @@ fn create_gpio_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, Frame
     if let TaskConfig::Gpio(cfg) = config {
         Ok(Box::new(GpioTask::new(cfg.name, cfg.pins)))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for GPIO task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for GPIO task".to_string(),
+        ))
     }
 }
 
 fn create_serial_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::Serial(cfg) = config {
-        Ok(Box::new(SerialTask::new(cfg.name, cfg.port, cfg.baud_rate)))
+        Ok(Box::new(SerialTask::with_read_signals(
+            cfg.name,
+            cfg.port,
+            cfg.baud_rate,
+            cfg.signals,
+            cfg.read_signals,
+        )))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for Serial task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for Serial task".to_string(),
+        ))
     }
 }
 
 fn create_udp_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::Udp(cfg) = config {
-        Ok(Box::new(UdpTask::new(cfg.name, cfg.local_addr, cfg.remote_addr)))
+        Ok(Box::new(UdpTask::new(
+            cfg.name,
+            cfg.local_addr,
+            cfg.remote_addr,
+        )))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for UDP task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for UDP task".to_string(),
+        ))
     }
 }
 
 fn create_analog_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::Analog(cfg) = config {
-        Ok(Box::new(AnalogTask::new(cfg.name, cfg.channels, cfg.is_input, cfg.sampling_rate_hz)))
+        Ok(Box::new(AnalogTask::new(
+            cfg.name,
+            cfg.channels,
+            cfg.is_input,
+            cfg.sampling_rate_hz,
+        )))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for Analog task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for Analog task".to_string(),
+        ))
     }
 }
 
 fn create_modbus_tcp_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::ModbusTcp(cfg) = config {
-        Ok(Box::new(ModbusTcpTask::new(cfg.name, cfg.ip_address, cfg.port)))
+        Ok(Box::new(ModbusTcpTask::new(
+            cfg.name,
+            cfg.ip_address,
+            cfg.port,
+        )))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for Modbus TCP task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for Modbus TCP task".to_string(),
+        ))
     }
 }
 
@@ -1195,7 +1902,9 @@ fn create_custom_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, Fra
     if let TaskConfig::Custom(cfg) = config {
         Ok(Box::new(CustomTask::new(cfg.name)))
     } else {
-        Err(FrameworkError::ConfigurationError("Invalid config for Custom task".to_string()))
+        Err(FrameworkError::ConfigurationError(
+            "Invalid config for Custom task".to_string(),
+        ))
     }
 }
 
@@ -1209,18 +1918,28 @@ impl Logger {
     pub fn new(file_path: &str, logged_output_names: Vec<String>) -> Result<Self, FrameworkError> {
         let file = File::create(file_path).map_err(FrameworkError::IoError)?;
         let writer = Writer::from_writer(file);
-        Ok(Logger { writer, headers_written: false, logged_output_names })
+        Ok(Logger {
+            writer,
+            headers_written: false,
+            logged_output_names,
+        })
     }
 
     pub fn write_headers(&mut self) -> Result<(), FrameworkError> {
         let mut headers = vec!["Time".to_string()];
         headers.extend(self.logged_output_names.iter().cloned());
-        self.writer.write_record(headers).map_err(FrameworkError::CsvError)?;
+        self.writer
+            .write_record(headers)
+            .map_err(FrameworkError::CsvError)?;
         self.headers_written = true;
         Ok(())
     }
 
-    pub fn write_record(&mut self, current_time_secs: f64, task_outputs: &HashMap<String, HashMap<String, f64>>) -> Result<(), FrameworkError> {
+    pub fn write_record(
+        &mut self,
+        current_time_secs: f64,
+        task_outputs: &HashMap<String, HashMap<String, f64>>,
+    ) -> Result<(), FrameworkError> {
         if !self.headers_written {
             eprintln!("Warning: Attempted to write data before headers.");
         }
@@ -1243,7 +1962,9 @@ impl Logger {
                 record.push("".to_string()); // Invalid format
             }
         }
-        self.writer.write_record(record).map_err(FrameworkError::CsvError)?;
+        self.writer
+            .write_record(record)
+            .map_err(FrameworkError::CsvError)?;
         Ok(())
     }
 
@@ -1261,19 +1982,34 @@ pub async fn send_control_command(command: SimulationStatus) -> Result<(), Frame
         SimulationStatus::Stopped => "http://127.0.0.1:3030/control?cmd=stop",
     };
 
-    client.get(url).send().await
+    client
+        .get(url)
+        .send()
+        .await
         .map_err(|e| FrameworkError::WebServerError(e.to_string()))?;
 
     Ok(())
 }
 
-pub async fn start_web_server(sim_graph_arc: Arc<RwLock<SimulationGraph>>, mut shutdown_rx: watch::Receiver<SimulationStatus>) -> Result<(watch::Sender<SimulationStatus>, Arc<RwLock<SimulationData>>, tokio::task::JoinHandle<Result<(), FrameworkError>>, watch::Sender<SimulationStatus>), FrameworkError> {
+pub async fn start_web_server(
+    sim_graph_arc: Arc<RwLock<SimulationGraph>>,
+    mut shutdown_rx: watch::Receiver<SimulationStatus>,
+) -> Result<
+    (
+        watch::Sender<SimulationStatus>,
+        Arc<RwLock<SimulationData>>,
+        tokio::task::JoinHandle<Result<(), FrameworkError>>,
+        watch::Sender<SimulationStatus>,
+    ),
+    FrameworkError,
+> {
     println!("start_web_server: Initializing...");
     let (status_tx, _status_rx) = watch::channel(SimulationStatus::Stopped);
     let simulation_data = Arc::new(RwLock::new(SimulationData {
         current_time_secs: 0.0,
         task_outputs: HashMap::new(),
         task_execution_times_micros: HashMap::new(),
+        timing: TimingStats::default(),
     }));
 
     let data_filter_for_web = Arc::clone(&simulation_data);
@@ -1288,40 +2024,44 @@ pub async fn start_web_server(sim_graph_arc: Arc<RwLock<SimulationGraph>>, mut s
 
     let combined_routes = warp::path!("hello")
         .map(|| "Hello, world!")
-        .or(warp::path("control").and(warp::query::<HashMap<String, String>>()).map(move |params: HashMap<String, String>| {
-            if let Some(cmd) = params.get("cmd") {
-                match cmd.as_str() {
-                    "start" => {
-                        println!("Web server: Received start command.");
-                        let _ = status_tx_for_routes.send(SimulationStatus::Running);
-                        "Simulation started."
-                    },
-                    "pause" => {
-                        println!("Web server: Received pause command.");
-                        let _ = status_tx_for_routes.send(SimulationStatus::Paused);
-                        "Simulation paused."
-                    },
-                    "resume" => {
-                        println!("Web server: Received resume command.");
-                        let _ = status_tx_for_routes.send(SimulationStatus::Running);
-                        "Simulation resumed."
-                    },
-                    "stop" => {
-                        println!("Web server: Received stop command.");
-                        let _ = status_tx_for_routes.send(SimulationStatus::Stopped);
-                        "Simulation stopped."
-                    },
-                    _ => "Unknown command.",
+        .or(warp::path("control")
+            .and(warp::query::<HashMap<String, String>>())
+            .map(move |params: HashMap<String, String>| {
+                if let Some(cmd) = params.get("cmd") {
+                    match cmd.as_str() {
+                        "start" => {
+                            println!("Web server: Received start command.");
+                            let _ = status_tx_for_routes.send(SimulationStatus::Running);
+                            "Simulation started."
+                        }
+                        "pause" => {
+                            println!("Web server: Received pause command.");
+                            let _ = status_tx_for_routes.send(SimulationStatus::Paused);
+                            "Simulation paused."
+                        }
+                        "resume" => {
+                            println!("Web server: Received resume command.");
+                            let _ = status_tx_for_routes.send(SimulationStatus::Running);
+                            "Simulation resumed."
+                        }
+                        "stop" => {
+                            println!("Web server: Received stop command.");
+                            let _ = status_tx_for_routes.send(SimulationStatus::Stopped);
+                            "Simulation stopped."
+                        }
+                        _ => "Unknown command.",
+                    }
+                } else {
+                    "No command specified."
                 }
-            } else {
-                "No command specified."
-            }
-        }))
-        .or(warp::path!("data").and(data_filter.clone()).and_then(move |data: Arc<RwLock<SimulationData>>| async move {
-            println!("Web server: Data endpoint hit.");
-            let data = data.read().await;
-            Ok::<_, warp::Rejection>(warp::reply::json(&*data))
-        }))
+            }))
+        .or(warp::path!("data").and(data_filter.clone()).and_then(
+            move |data: Arc<RwLock<SimulationData>>| async move {
+                println!("Web server: Data endpoint hit.");
+                let data = data.read().await;
+                Ok::<_, warp::Rejection>(warp::reply::json(&*data))
+            },
+        ))
         .or(warp::path!("graph").and(warp::any()).and_then(move || {
             println!("Web server: Graph endpoint hit.");
             let sim_graph_for_web = Arc::clone(&sim_graph_for_web_graph);
@@ -1340,7 +2080,8 @@ pub async fn start_web_server(sim_graph_arc: Arc<RwLock<SimulationGraph>>, mut s
 
                 let mut dependencies_info = Vec::new();
                 for edge_index in sim_graph_guard.graph.edge_indices() {
-                    let (from_node, to_node) = sim_graph_guard.graph.edge_endpoints(edge_index).unwrap();
+                    let (from_node, to_node) =
+                        sim_graph_guard.graph.edge_endpoints(edge_index).unwrap();
                     let from_task_name = sim_graph_guard.graph[from_node].read().await.get_name();
                     let to_task_name = sim_graph_guard.graph[to_node].read().await.get_name();
                     let dep_type = match &sim_graph_guard.graph[edge_index] {
@@ -1367,49 +2108,63 @@ pub async fn start_web_server(sim_graph_arc: Arc<RwLock<SimulationGraph>>, mut s
                 Ok::<_, warp::Rejection>(warp::reply::json(&graph_info))
             }
         }))
-        .or(warp::path!("parameters").and(warp::any()).and_then(move || {
-            println!("Web server: Parameters endpoint hit.");
-            let sim_graph_for_web = Arc::clone(&sim_graph_for_web_params);
-            async move {
-                let sim_graph_guard = sim_graph_for_web.read().await;
-                let mut all_parameters: HashMap<String, HashMap<String, Parameter>> = HashMap::new();
-                for node_index in sim_graph_guard.graph.node_indices() {
-                    let task_arc = sim_graph_guard.graph[node_index].clone();
-                    let task = task_arc.read().await;
-                    let parameters = task.get_parameters();
-                    if !parameters.is_empty() {
-                        all_parameters.insert(task.get_name(), parameters);
-                    }
-                }
-                Ok::<_, warp::Rejection>(warp::reply::json(&all_parameters))
-            }
-        }))
-        .or(warp::path!("parameters" / "set").and(warp::post()).and(warp::body::json()).and(warp::any()).and_then(move |req: SetParameterRequest| {
-            println!("Web server: Set parameters endpoint hit.");
-            let sim_graph_for_web = Arc::clone(&sim_graph_for_web_set_params);
-            async move {
-                let sim_graph_guard = sim_graph_for_web.write().await;
-                for node_index in sim_graph_guard.graph.node_indices() {
-                    let task_arc = sim_graph_guard.graph[node_index].clone();
-                    let mut task = task_arc.write().await;
-                    if task.get_name() == req.task_name {
-                        match task.set_parameter(&req.param_name, req.param_value) {
-                            Ok(_) => return Ok::<_, warp::Rejection>(warp::reply::json(&"Parameter set successfully.")),
-                            Err(e) => return Err(warp::reject::custom(e)),
+        .or(warp::path!("parameters")
+            .and(warp::any())
+            .and_then(move || {
+                println!("Web server: Parameters endpoint hit.");
+                let sim_graph_for_web = Arc::clone(&sim_graph_for_web_params);
+                async move {
+                    let sim_graph_guard = sim_graph_for_web.read().await;
+                    let mut all_parameters: HashMap<String, HashMap<String, Parameter>> =
+                        HashMap::new();
+                    for node_index in sim_graph_guard.graph.node_indices() {
+                        let task_arc = sim_graph_guard.graph[node_index].clone();
+                        let task = task_arc.read().await;
+                        let parameters = task.get_parameters();
+                        if !parameters.is_empty() {
+                            all_parameters.insert(task.get_name(), parameters);
                         }
                     }
+                    Ok::<_, warp::Rejection>(warp::reply::json(&all_parameters))
                 }
-                Err(warp::reject::custom(FrameworkError::ConfigurationError(format!("Task '{}' not found.", req.task_name))))
-            }
-        }));
+            }))
+        .or(warp::path!("parameters" / "set")
+            .and(warp::post())
+            .and(warp::body::json())
+            .and(warp::any())
+            .and_then(move |req: SetParameterRequest| {
+                println!("Web server: Set parameters endpoint hit.");
+                let sim_graph_for_web = Arc::clone(&sim_graph_for_web_set_params);
+                async move {
+                    let sim_graph_guard = sim_graph_for_web.write().await;
+                    for node_index in sim_graph_guard.graph.node_indices() {
+                        let task_arc = sim_graph_guard.graph[node_index].clone();
+                        let mut task = task_arc.write().await;
+                        if task.get_name() == req.task_name {
+                            match task.set_parameter(&req.param_name, req.param_value) {
+                                Ok(_) => {
+                                    return Ok::<_, warp::Rejection>(warp::reply::json(
+                                        &"Parameter set successfully.",
+                                    ))
+                                }
+                                Err(e) => return Err(warp::reject::custom(e)),
+                            }
+                        }
+                    }
+                    Err(warp::reject::custom(FrameworkError::ConfigurationError(
+                        format!("Task '{}' not found.", req.task_name),
+                    )))
+                }
+            }));
 
     let server_handle = tokio::spawn(async move {
         let addr = ([127, 0, 0, 1], 3030);
         println!("Web server bound to address: {:?}", addr);
-        let (_, server) = warp::serve(combined_routes).bind_with_graceful_shutdown(addr, async move {
-            shutdown_rx.changed().await.ok();
-            println!("Web server shutting down.");
-        });
+        let (_, server) =
+            warp::serve(combined_routes).bind_with_graceful_shutdown(addr, async move {
+                shutdown_rx.changed().await.ok();
+                println!("Web server shutting down.");
+            });
         server.await;
         println!("Web server task finished gracefully.");
         Ok::<(), FrameworkError>(())
@@ -1432,10 +2187,12 @@ pub async fn run_framework(
     println!("run_framework: Starting...");
 
     let config: SimulationConfig = {
-        let path = config_file_path.ok_or(FrameworkError::ConfigurationError("Configuration file path not provided.".to_string()))?;
+        let path = config_file_path.ok_or(FrameworkError::ConfigurationError(
+            "Configuration file path not provided.".to_string(),
+        ))?;
         println!("run_framework: Reading config from {}", path.display());
         let config_content = fs::read_to_string(&path).await?;
-        
+
         let deserialized_config: SimulationConfig = toml::from_str(&config_content)?;
         deserialized_config
     };
@@ -1447,11 +2204,15 @@ pub async fn run_framework(
     if let Some(multiplier) = config.time_multiplier {
         if multiplier > 0.0 {
             time_step = Duration::from_secs_f64(time_step.as_secs_f64() / multiplier);
-            println!("run_framework: Applying time multiplier: {}. Adjusted time step: {:?}", multiplier, time_step);
+            println!(
+                "run_framework: Applying time multiplier: {}. Adjusted time step: {:?}",
+                multiplier, time_step
+            );
         }
     }
 
-    let mut interval = time::interval(time_step);
+    let mut ticks: u64 = 0;
+    let mut timing = TimingStats::default();
     let mut current_time = Duration::from_secs(0);
 
     println!("run_framework: Starting simulation loop...");
@@ -1474,11 +2235,11 @@ pub async fn run_framework(
         println!("run_framework: Creating task: {:?}", task_config);
         let task = task_factory.create_task(task_config)?;
         let task_name = task.get_name();
-        let is_io = task.as_any().is::<GpioTask>() ||
-                     task.as_any().is::<SerialTask>() ||
-                     task.as_any().is::<UdpTask>() ||
-                     task.as_any().is::<AnalogTask>() ||
-                     task.as_any().is::<ModbusTcpTask>();
+        let is_io = task.as_any().is::<GpioTask>()
+            || task.as_any().is::<SerialTask>()
+            || task.as_any().is::<UdpTask>()
+            || task.as_any().is::<AnalogTask>()
+            || task.as_any().is::<ModbusTcpTask>();
         let task_arc = Arc::new(RwLock::new(task));
         let node_index = sim_graph.add_task(task_name, task_arc.clone());
         if is_io {
@@ -1491,11 +2252,15 @@ pub async fn run_framework(
         let dep_type = match dep_config.dep_type.as_str() {
             "direct" => DependencyType::Direct(dep_config.data_flow),
             "memory_block" => DependencyType::MemoryBlock(dep_config.data_flow),
-            _ => return Err(FrameworkError::ConfigurationError(format!("Unknown dependency type: {}", dep_config.dep_type))),
+            _ => {
+                return Err(FrameworkError::ConfigurationError(format!(
+                    "Unknown dependency type: {}",
+                    dep_config.dep_type
+                )))
+            }
         };
         sim_graph.add_dependency(&dep_config.from, &dep_config.to, dep_type)?;
     }
-
 
     let execution_order = sim_graph.get_execution_order()?;
     println!("run_framework: Execution order determined.");
@@ -1506,7 +2271,10 @@ pub async fn run_framework(
     for node_index in &io_task_indices {
         let task_arc = sim_graph_arc.read().await.graph[*node_index].clone();
         let mut task = task_arc.write().await;
-        println!("run_framework: Initializing I/O for task: {}", task.get_name());
+        println!(
+            "run_framework: Initializing I/O for task: {}",
+            task.get_name()
+        );
         if let Some(io_task) = task.as_any_mut().downcast_mut::<GpioTask>() {
             if let Err(e) = io_task.initialize_io().await {
                 eprintln!("Error initializing GPIO task {}: {}", io_task.get_name(), e);
@@ -1514,7 +2282,11 @@ pub async fn run_framework(
             }
         } else if let Some(io_task) = task.as_any_mut().downcast_mut::<SerialTask>() {
             if let Err(e) = io_task.initialize_io().await {
-                eprintln!("Error initializing Serial task {}: {}", io_task.get_name(), e);
+                eprintln!(
+                    "Error initializing Serial task {}: {}",
+                    io_task.get_name(),
+                    e
+                );
                 return Err(e);
             }
         } else if let Some(io_task) = task.as_any_mut().downcast_mut::<UdpTask>() {
@@ -1524,19 +2296,30 @@ pub async fn run_framework(
             }
         } else if let Some(io_task) = task.as_any_mut().downcast_mut::<AnalogTask>() {
             if let Err(e) = io_task.initialize_io().await {
-                eprintln!("Error initializing Analog task {}: {}", io_task.get_name(), e);
+                eprintln!(
+                    "Error initializing Analog task {}: {}",
+                    io_task.get_name(),
+                    e
+                );
                 return Err(e);
             }
         } else if let Some(io_task) = task.as_any_mut().downcast_mut::<ModbusTcpTask>() {
             if let Err(e) = io_task.initialize_io().await {
-                eprintln!("Error initializing Modbus TCP task {}: {}", io_task.get_name(), e);
+                eprintln!(
+                    "Error initializing Modbus TCP task {}: {}",
+                    io_task.get_name(),
+                    e
+                );
                 return Err(e);
             }
         }
     }
 
     let mut logger = if let Some(logging_config) = &config.logging {
-        println!("run_framework: Initializing logger with config: {:?}", logging_config);
+        println!(
+            "run_framework: Initializing logger with config: {:?}",
+            logging_config
+        );
         let mut logged_output_names = Vec::new();
         for (task_name, outputs) in &logging_config.logged_outputs {
             for output_name in outputs {
@@ -1565,11 +2348,20 @@ pub async fn run_framework(
     // upon critical failures during configuration, graph construction, or I/O operations.
     // Future enhancements may include more sophisticated error recovery mechanisms.
 
+    // The clock of the loop starts here, after the configuration and the devices are ready: a long
+    // start would otherwise leave every cycle of the run late by the time the start took.
+    //
+    // A late cycle lets the next one start at once, so a short overrun is caught up and the plant
+    // keeps real time; an overrun that the loop cannot catch up with shows as a growing lateness,
+    // which is the honest reading of a loop that cannot hold its step (REQ-TIMING-ACCOUNTING).
+    let base = std::time::Instant::now();
+    let mut interval = time::interval_at(time::Instant::now() + time_step, time_step);
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Burst);
+
     loop {
         tokio::select! {
             _ = interval.tick() => {
                 // Handle tick
-                println!("run_framework: Tick received.");
             }
             res = status_rx.changed() => {
                 println!("run_framework: Status change detected.");
@@ -1582,18 +2374,21 @@ pub async fn run_framework(
         }
 
         let current_status = status_rx.borrow().clone();
-        println!("run_framework: Current status: {:?}", current_status);
+        logln!("run_framework: Current status: {:?}", current_status);
 
         match current_status {
             SimulationStatus::Running => {
+                ticks += 1;
+                let expected = base + time_step * (ticks as u32);
+                let late = std::time::Instant::now().saturating_duration_since(expected);
                 current_time += time_step;
-                println!("run_framework: Simulation Time: {:?}", current_time);
+                logln!("run_framework: Simulation Time: {:?}", current_time);
 
                 // Read all I/O inputs
                 for node_index in &io_task_indices {
                     let task_arc = sim_graph_arc.read().await.graph[*node_index].clone();
                     let mut task = task_arc.write().await;
-                    println!("run_framework: Reading I/O for task: {}", task.get_name());
+                    logln!("run_framework: Reading I/O for task: {}", task.get_name());
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<GpioTask>() {
                         if let Err(e) = io_task.read_io().await {
                             eprintln!("Error reading from GPIO task {}: {}", io_task.get_name(), e);
@@ -1601,7 +2396,11 @@ pub async fn run_framework(
                     }
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<SerialTask>() {
                         if let Err(e) = io_task.read_io().await {
-                            eprintln!("Error reading from Serial task {}: {}", io_task.get_name(), e);
+                            eprintln!(
+                                "Error reading from Serial task {}: {}",
+                                io_task.get_name(),
+                                e
+                            );
                         }
                     }
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<UdpTask>() {
@@ -1611,12 +2410,20 @@ pub async fn run_framework(
                     }
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<AnalogTask>() {
                         if let Err(e) = io_task.read_io().await {
-                            eprintln!("Error reading from Analog task {}: {}", io_task.get_name(), e);
+                            eprintln!(
+                                "Error reading from Analog task {}: {}",
+                                io_task.get_name(),
+                                e
+                            );
                         }
                     }
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<ModbusTcpTask>() {
                         if let Err(e) = io_task.read_io().await {
-                            eprintln!("Error reading from Modbus TCP task {}: {}", io_task.get_name(), e);
+                            eprintln!(
+                                "Error reading from Modbus TCP task {}: {}",
+                                io_task.get_name(),
+                                e
+                            );
                         }
                     }
                 }
@@ -1630,9 +2437,10 @@ pub async fn run_framework(
                 for node_index in &execution_order {
                     let task_arc = sim_graph_arc.read().await.graph[*node_index].clone();
                     let mut task = task_arc.write().await;
+                    let task_name = task.get_name();
 
                     let start_time = time::Instant::now();
-                    println!("run_framework: Executing task: {}", task.get_name());
+                    logln!("run_framework: Executing task: {}", task_name);
                     if let Err(e) = task.execute(current_time).await {
                         eprintln!("Error executing task {}: {}", task.get_name(), e);
                         // Here we could implement different recovery mechanisms:
@@ -1646,10 +2454,9 @@ pub async fn run_framework(
                     let elapsed_micros = (end_time - start_time).as_micros() as u64;
 
                     // Store execution time
-                    sim_data_guard.task_execution_times_micros.insert(
-                        task.get_name(),
-                        elapsed_micros,
-                    );
+                    sim_data_guard
+                        .task_execution_times_micros
+                        .insert(task.get_name(), elapsed_micros);
 
                     // Collect outputs for monitoring
                     let mut task_output_map = HashMap::new();
@@ -1658,12 +2465,39 @@ pub async fn run_framework(
                             task_output_map.insert(output_name, output_val);
                         }
                     }
+                    // Hand the outputs of this task to the tasks that depend on it, so a chain
+                    // carries a signal from the plant to the link and back (REQ-DATA-FLOW). The
+                    // source is released first, so a long chain cannot deadlock against itself.
+                    let edges = sim_graph_arc.read().await.successors(*node_index);
+                    drop(task);
+                    for (target, dependency) in edges {
+                        // A memory block models the one step of delay that a link needs to close a
+                        // loop: the value still moves, one cycle later (REQ-DATA-FLOW).
+                        let flow = match dependency {
+                            DependencyType::Direct(flow) | DependencyType::MemoryBlock(flow) => {
+                                flow
+                            }
+                        };
+                        if flow != "output_to_input" || target == *node_index {
+                            continue;
+                        }
+                        let target_arc = sim_graph_arc.read().await.graph[target].clone();
+                        let mut target_task = target_arc.write().await;
+                        for (name, value) in &task_output_map {
+                            target_task.set_input(name, *value);
+                        }
+                    }
+
                     if !task_output_map.is_empty() {
-                        sim_data_guard.task_outputs.insert(task.get_name(), task_output_map);
+                        sim_data_guard
+                            .task_outputs
+                            .insert(task_name, task_output_map);
                     }
 
                     // Log FMU1 output_var
-                    if let Err(e) = logger.write_record(current_time.as_secs_f64(), &sim_data_guard.task_outputs) {
+                    if let Err(e) = logger
+                        .write_record(current_time.as_secs_f64(), &sim_data_guard.task_outputs)
+                    {
                         eprintln!("Failed to write log record: {}", e);
                     }
                 }
@@ -1673,7 +2507,7 @@ pub async fn run_framework(
                 for node_index in &io_task_indices {
                     let task_arc = sim_graph_arc.read().await.graph[*node_index].clone();
                     let mut task = task_arc.write().await;
-                    println!("run_framework: Writing I/O for task: {}", task.get_name());
+                    logln!("run_framework: Writing I/O for task: {}", task.get_name());
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<GpioTask>() {
                         if let Err(e) = io_task.write_io().await {
                             eprintln!("Error writing to GPIO task {}: {}", io_task.get_name(), e);
@@ -1696,29 +2530,41 @@ pub async fn run_framework(
                     }
                     if let Some(io_task) = task.as_any_mut().downcast_mut::<ModbusTcpTask>() {
                         if let Err(e) = io_task.write_io().await {
-                            eprintln!("Error writing to Modbus TCP task {}: {}", io_task.get_name(), e);
+                            eprintln!(
+                                "Error writing to Modbus TCP task {}: {}",
+                                io_task.get_name(),
+                                e
+                            );
                         }
                     }
                 }
+
+                let busy = std::time::Instant::now().saturating_duration_since(expected + late);
+                timing.record(late, busy, time_step);
+                simulation_data.write().await.timing = timing.clone();
 
                 if current_time >= simulation_duration {
                     println!("run_framework: Simulation finished.");
                     break;
                 }
-            },
+            }
             SimulationStatus::Paused => {
-                println!("run_framework: Simulation Paused at Time: {:?}", current_time);
+                println!(
+                    "run_framework: Simulation Paused at Time: {:?}",
+                    current_time
+                );
                 // Do nothing, just wait for status change
-            },
+            }
             SimulationStatus::Stopped => {
                 println!("run_framework: Simulation Stopped.");
                 break;
-            },
+            }
         }
     }
 
     logger.flush()?;
     println!("run_framework: Logger flushed.");
+    println!("run_framework: Timing: {}", timing.report());
 
     Ok(())
 }
