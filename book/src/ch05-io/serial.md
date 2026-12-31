@@ -47,6 +47,14 @@ The task reads in every step but writes only in the step that heard the target, 
 
 `solicited` changes nothing in the frame, and a broadcasting target still works against a solicited plant: the plant answers each frame that it hears.
 
+## A frame is whole, or it waits
+
+A write to a serial port can be short. The transmit buffer of the device, of the driver, or of a pseudo-terminal holds a limited number of bytes, and a task that writes into a full buffer is refused, either with an error or with a count smaller than the frame. The naive answer, keep what went out and drop the rest, is the worst one: the frame arrives cut in half, the decoder of the target spends a CRC failure and a resynchronisation on it, and the demonstration reports a fault of the wire that the wire did not have.
+
+The task therefore writes from a queue. When the line refuses, the step ends with the rest of the frame still in the queue, and the next step finishes it; the frame is late, never broken. `tx_frames` counts a frame when its last byte went out, and the frame carries the time at which it was *built*, so the target can still tell how old the state is.
+
+This is what a pseudo-terminal on a workstation does under load, and it is what a USB serial port does under a scheduler that does not give the plant a whole millisecond: the two ends of a demonstration notice a broken frame much sooner than they notice a late one.
+
 ## The frame
 
 The task writes one frame for each step and reads every whole frame that arrives. The layout is fixed and little-endian:

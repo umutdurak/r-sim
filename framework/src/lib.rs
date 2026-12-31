@@ -761,6 +761,14 @@ pub struct SerialTask {
     solicited: bool,
     /// A whole frame arrived since the last write. A solicited link writes only when it holds one.
     heard: bool,
+    /// The bytes of a frame that the wire has not taken yet.
+    ///
+    /// A pseudo-terminal, and a USB serial port, refuse a write when the buffer on the other side
+    /// is full. A frame that is cut in half is worse than a frame that is late: the decoder of the
+    /// target spends a CRC failure and a resynchronisation on a fault that carries no information,
+    /// and a demonstration that counts faults sees a wire that lies. So the task writes from this
+    /// queue and gives up the *step*, not the frame, when the wire refuses.
+    pending: Vec<u8>,
     parameters: HashMap<String, Parameter>,
 }
 
@@ -817,6 +825,7 @@ impl SerialTask {
             read_timeout: std::time::Duration::from_millis(5),
             solicited: false,
             heard: false,
+            pending: Vec::new(),
             parameters,
         }
     }
@@ -1061,16 +1070,19 @@ impl IoTask for SerialTask {
             );
             return Ok(());
         }
-        let t_us = self.started.elapsed().as_micros() as u32;
         // A solicited link is silent until it hears the target: the target asked, and the step
-        // answers it. A broadcast link writes every step.
-        if self.solicited && !self.heard {
-            return Ok(());
+        // answers it. A broadcast link writes every step. A frame that is still on its way out is
+        // finished first: the step can end early, the frame cannot end in the middle.
+        if self.pending.is_empty() {
+            if self.solicited && !self.heard {
+                return Ok(());
+            }
+            let t_us = self.started.elapsed().as_micros() as u32;
+            match self.frame_bytes(t_us)? {
+                Some(bytes) => self.pending = bytes,
+                None => return Ok(()),
+            }
         }
-        let bytes = match self.frame_bytes(t_us)? {
-            Some(bytes) => bytes,
-            None => return Ok(()),
-        };
         if let Some(link) = self.link.as_ref() {
             let mut link = link.lock().map_err(|_| {
                 FrameworkError::TaskExecutionError(format!(
@@ -1078,21 +1090,32 @@ impl IoTask for SerialTask {
                     self.name
                 ))
             })?;
-            match link.write_all(&bytes) {
-                Ok(()) => {
-                    self.heard = false;
-                    self.tx_frames = self.tx_frames.wrapping_add(1);
-                    logln!(
-                        "    Serial Task {} wrote frame {} ({} bytes).",
-                        self.name,
-                        self.seq.wrapping_sub(1),
-                        bytes.len()
-                    );
+            let mut written = 0usize;
+            while written < self.pending.len() {
+                match link.write(&self.pending[written..]) {
+                    Ok(0) => break, // The wire took nothing; it may take the rest next step.
+                    Ok(count) => written += count,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => {
+                        // The frame cannot be finished, and a broken frame must not be half sent:
+                        // the queue goes, the counter says so, and the next step starts clean.
+                        self.pending.clear();
+                        self.tx_errors = self.tx_errors.wrapping_add(1);
+                        eprintln!("Serial Task {} cannot write: {e}", self.name);
+                        return Ok(());
+                    }
                 }
-                Err(e) => {
-                    self.tx_errors = self.tx_errors.wrapping_add(1);
-                    eprintln!("Serial Task {} cannot write: {e}", self.name);
-                }
+            }
+            self.pending.drain(..written);
+            if self.pending.is_empty() {
+                self.heard = false;
+                self.tx_frames = self.tx_frames.wrapping_add(1);
+                logln!(
+                    "    Serial Task {} wrote frame {} ({} bytes).",
+                    self.name,
+                    self.seq.wrapping_sub(1),
+                    frame_len(self.signals.len())
+                );
             }
         }
         Ok(())
@@ -2630,4 +2653,98 @@ pub async fn run_framework(
     println!("run_framework: Timing: {}", timing.report());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod serial_write_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    /// A wire that takes a byte string only in pieces, the way a pseudo-terminal with a full
+    /// buffer does: it says `WouldBlock` until the application on the other side reads.
+    struct ReluctantLink {
+        room: Arc<AtomicUsize>,
+        written: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl std::io::Read for ReluctantLink {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+        }
+    }
+
+    impl std::io::Write for ReluctantLink {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let room = self.room.load(std::sync::atomic::Ordering::SeqCst);
+            if room == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let count = buffer.len().min(room);
+            self.written
+                .lock()
+                .unwrap()
+                .extend_from_slice(&buffer[..count]);
+            self.room
+                .fetch_sub(count, std::sync::atomic::Ordering::SeqCst);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A link that refuses a write leaves the frame whole in the queue of the task, and finishes it
+    /// in the steps that follow: the bytes on the wire are always one frame, never a prefix of one.
+    #[tokio::test]
+    async fn a_busy_wire_delays_a_frame_instead_of_cutting_it() {
+        let room = Arc::new(AtomicUsize::new(0));
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let mut task = SerialTask::with_signals(
+            "Link".to_string(),
+            "a wire".to_string(),
+            115200,
+            vec!["altitude".to_string()],
+        );
+        task.solicited = true;
+        task.heard = true;
+        task.inputs.insert("altitude".to_string(), 1000.4);
+        task.link = Some(Mutex::new(Box::new(ReluctantLink {
+            room: Arc::clone(&room),
+            written: Arc::clone(&written),
+        })));
+
+        // The wire is full: the step ends, the frame waits, and nothing is cut.
+        task.write_io()
+            .await
+            .expect("a refused write is not an error");
+        let length = frame_len(1);
+        assert_eq!(task.pending.len(), length, "the frame waits whole");
+        assert_eq!(written.lock().unwrap().len(), 0, "no byte went out");
+        assert_eq!(task.tx_frames, 0);
+
+        // Eight bytes of room: the head goes out, the rest waits.
+        room.store(8, std::sync::atomic::Ordering::SeqCst);
+        task.write_io()
+            .await
+            .expect("a partial write is not an error");
+        assert_eq!(task.pending.len(), length - 8);
+        assert_eq!(written.lock().unwrap().len(), 8);
+
+        // Room for the rest: the frame is complete, and it is the frame that was built first.
+        room.store(1024, std::sync::atomic::Ordering::SeqCst);
+        task.write_io().await.expect("the wire has room");
+        assert!(task.pending.is_empty());
+        assert_eq!(task.tx_frames, 1);
+        assert!(
+            !task.heard,
+            "the answer went out, so the next request is new"
+        );
+
+        let bytes = written.lock().unwrap().clone();
+        assert_eq!(bytes.len(), length);
+        let frame = Frame::decode(&bytes).expect("one whole frame, in one piece");
+        assert_eq!(frame.values[0], 1000.4);
+    }
 }

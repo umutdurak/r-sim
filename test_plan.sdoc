@@ -235,6 +235,18 @@ STEPS:
 EXPECTED_RESULTS: The silence of the line is silence, the one request draws one answer, and the task counts the same frames as the line carries.
 TEST_TYPE: Integration, Functional
 
+[TEST_CASE]
+UID: TC-IO-011
+TITLE: Verify that a busy wire delays a frame instead of cutting it.
+REFINES: REQ-HIL-WHOLE, REQ-HIL-LINK
+PRECONDITIONS: A `SerialTask` with a link that accepts no byte, then eight bytes, then more than one frame; the unit test `serial_write_tests` builds exactly that.
+STEPS:
+  1. Step the task with a wire that refuses the write: no byte goes out, and the frame waits whole.
+  2. Give the wire eight bytes: the head of the frame goes out, and the rest waits.
+  3. Give the wire room for the rest: the frame is complete, and it is the frame that was built first.
+EXPECTED_RESULTS: The bytes on the wire are always one whole frame, never a prefix of one, and `tx_frames` counts the frame once.
+TEST_TYPE: Unit, Functional
+
 [/GROUP]
 
 [GROUP]

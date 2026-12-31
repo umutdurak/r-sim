@@ -402,6 +402,20 @@ STATUS: Implemented
 REFINES: REQ-HIL-LINK
 
 [REQUIREMENT]
+UID: REQ-HIL-WHOLE
+TITLE: Whole Frames on a Busy Wire
+STATEMENT: >
+  The framework shall not put a prefix of a frame on the wire. A serial line, and a
+  pseudo-terminal in particular, can refuse a write when the buffer on the other
+  side is full; the task shall keep the bytes that the line did not take and finish
+  the frame in the steps that follow, instead of sending the part that fit and
+  dropping the rest. A frame that arrives cut in half costs the target a CRC
+  failure and a resynchronisation, and it reports a fault of the wire that the wire
+  did not have.
+STATUS: Implemented
+REFINES: REQ-HIL-LINK
+
+[REQUIREMENT]
 UID: REQ-FMU-SIGNALS
 TITLE: Models with Several Named Signals
 STATEMENT: >
