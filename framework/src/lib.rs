@@ -1122,7 +1122,13 @@ impl IoTask for SerialTask {
     }
 }
 
-// Placeholder for UDP Communication Task
+/// A framed link over UDP (REQ-HIL-LINK, REQ-HIL-UDP).
+///
+/// The twin of [`SerialTask`]: one datagram carries one whole frame, so a read is atomic and the
+/// task keeps no queue of half-written bytes. It deliberately does not `connect` the socket: the
+/// peer of a module behind a published port answers from an address that is not the one the
+/// datagram was sent to, and a connected socket drops those answers. The remote is resolved once,
+/// when the task starts, so a step does not pay for a name lookup.
 pub struct UdpTask {
     name: String,
     inputs: HashMap<String, f64>,
@@ -1130,11 +1136,49 @@ pub struct UdpTask {
     socket: Option<tokio::net::UdpSocket>,
     local_addr: String,
     remote_addr: String,
+    remote: Option<std::net::SocketAddr>,
+    /// The order of the signals in each frame that the task writes (REQ-HIL-LINK). A link without
+    /// signals writes nothing.
+    signals: Vec<String>,
+    /// The order of the signals in each frame that the task reads (REQ-HIL-LINK). Empty means that
+    /// the link reads the frames it writes, which is the case of a symmetric link.
+    read_signals: Vec<String>,
+    /// True for a link that answers instead of broadcasting: it writes a frame only in a step in
+    /// which it received one (REQ-HIL-SOLICITED).
+    solicited: bool,
+    /// A whole frame arrived since the last write. A solicited link writes only when it holds one.
+    heard: bool,
+    decoder: Decoder,
+    seq: u32,
+    started: std::time::Instant,
+    tx_frames: u64,
+    tx_errors: u64,
     parameters: HashMap<String, Parameter>,
 }
 
 impl UdpTask {
     pub fn new(name: String, local_addr: String, remote_addr: String) -> Self {
+        UdpTask::with_signals(name, local_addr, remote_addr, Vec::new())
+    }
+
+    /// Gives the link with the order of the signals of its frames.
+    pub fn with_signals(
+        name: String,
+        local_addr: String,
+        remote_addr: String,
+        signals: Vec<String>,
+    ) -> Self {
+        UdpTask::with_read_signals(name, local_addr, remote_addr, signals, Vec::new())
+    }
+
+    /// Gives the link with the order of the signals that it writes and the ones that it reads.
+    pub fn with_read_signals(
+        name: String,
+        local_addr: String,
+        remote_addr: String,
+        signals: Vec<String>,
+        read_signals: Vec<String>,
+    ) -> Self {
         let mut parameters = HashMap::new();
         parameters.insert(
             "local_addr".to_string(),
@@ -1144,25 +1188,94 @@ impl UdpTask {
             "remote_addr".to_string(),
             Parameter::String(remote_addr.clone()),
         );
+        let read_signals = if read_signals.is_empty() {
+            signals.clone()
+        } else {
+            read_signals
+        };
+        let mut outputs = HashMap::new();
+        for signal in &read_signals {
+            outputs.insert(signal.clone(), 0.0);
+        }
+        for name in ["rx_frames", "rx_errors", "age_ms", "tx_frames"] {
+            outputs.insert(name.to_string(), 0.0);
+        }
         UdpTask {
             name,
             inputs: HashMap::new(),
-            outputs: HashMap::new(),
+            outputs,
             socket: None,
             local_addr,
             remote_addr,
+            remote: None,
+            signals,
+            read_signals,
+            solicited: false,
+            heard: false,
+            decoder: Decoder::new(),
+            seq: 0,
+            started: std::time::Instant::now(),
+            tx_frames: 0,
+            tx_errors: 0,
             parameters,
         }
+    }
+
+    /// Makes the link answer only the frames that it receives (REQ-HIL-SOLICITED).
+    pub fn solicited(mut self, solicited: bool) -> Self {
+        self.solicited = solicited;
+        self
+    }
+
+    /// Gives the bytes that the link writes, or `None` when the configuration names no signal.
+    fn frame_bytes(&mut self, t_us: u32) -> Result<Option<Vec<u8>>, FrameworkError> {
+        if self.signals.is_empty() {
+            return Ok(None);
+        }
+        let values: Vec<f32> = self
+            .signals
+            .iter()
+            .map(|name| self.inputs.get(name).copied().unwrap_or(0.0) as f32)
+            .collect();
+        let frame = Frame {
+            seq: self.seq,
+            t_us,
+            kind: KIND_STATE,
+            flags: 0,
+            values,
+        };
+        let bytes = frame.encode().map_err(FrameworkError::TaskExecutionError)?;
+        self.seq = self.seq.wrapping_add(1);
+        Ok(Some(bytes))
+    }
+
+    /// Writes the health of the link into the outputs, for the CSV log and the web page.
+    fn publish_counters(&mut self) {
+        let counters = self.decoder.counters();
+        self.outputs
+            .insert("rx_frames".to_string(), counters.frames as f64);
+        self.outputs.insert(
+            "rx_errors".to_string(),
+            (counters.crc_errors + counters.resyncs) as f64,
+        );
+        self.outputs.insert(
+            "age_ms".to_string(),
+            self.decoder
+                .age()
+                .map(|age| age.as_secs_f64() * 1000.0)
+                .unwrap_or(f64::MAX),
+        );
+        self.outputs
+            .insert("tx_frames".to_string(), self.tx_frames as f64);
     }
 }
 
 #[async_trait]
 impl SimulationTask for UdpTask {
     async fn execute(&mut self, _current_time: Duration) -> Result<(), FrameworkError> {
-        println!("  Executing UDP Task {}", self.name);
-        let _ = <Self as IoTask>::read_io(self).await?;
-        // Process inputs if any
-        let _ = <Self as IoTask>::write_io(self).await?;
+        // The loop reads each I/O task before the graph runs and writes each after it, so the link
+        // keeps one read and one write for each step.
+        logln!("  Executing UDP Task {}", self.name);
         Ok(())
     }
 
@@ -1239,57 +1352,109 @@ impl SimulationTask for UdpTask {
 #[async_trait]
 impl IoTask for UdpTask {
     async fn initialize_io(&mut self) -> Result<(), FrameworkError> {
+        if self.signals.is_empty() && self.read_signals.is_empty() {
+            logln!(
+                "    UDP Task {} names no signal; it relays nothing.",
+                self.name
+            );
+            return Ok(());
+        }
         let socket = tokio::net::UdpSocket::bind(&self.local_addr)
             .await
             .map_err(FrameworkError::IoError)?;
-        socket
-            .connect(&self.remote_addr)
+        let remote = tokio::net::lookup_host(self.remote_addr.as_str())
             .await
-            .map_err(FrameworkError::IoError)?;
+            .map_err(FrameworkError::IoError)?
+            .next()
+            .ok_or_else(|| {
+                FrameworkError::TaskExecutionError(format!(
+                    "UDP Task {} cannot resolve {}",
+                    self.name, self.remote_addr
+                ))
+            })?;
         self.socket = Some(socket);
-        println!(
-            "    UDP Task {} initialized and bound to {}.",
-            self.name, self.local_addr
+        self.remote = Some(remote);
+        logln!(
+            "    UDP Task {} bound {} and sends to {} with {} signals.",
+            self.name,
+            self.local_addr,
+            self.remote_addr,
+            self.signals.len()
         );
         Ok(())
     }
 
     async fn read_io(&mut self) -> Result<(), FrameworkError> {
+        if self.read_signals.is_empty() {
+            logln!(
+                "    UDP Task {} reading inputs on {}.",
+                self.name,
+                self.local_addr
+            );
+            return Ok(());
+        }
         if let Some(socket) = &self.socket {
-            let mut buf = [0; 1024];
-            match socket.try_recv(&mut buf) {
-                Ok(len) => {
-                    let received_data = &buf[..len];
-                    println!(
-                        "    UDP Task {} received {} bytes: {:?}",
-                        self.name, len, received_data
-                    );
-                    // Assuming the received data is a f64 for now
-                    if len >= 8 {
-                        let value = f64::from_be_bytes(buf[..8].try_into().unwrap());
-                        self.outputs.insert("udp_output".to_string(), value);
+            let mut buffer = [0u8; 1024];
+            loop {
+                match socket.try_recv_from(&mut buffer) {
+                    Ok((count, _from)) => {
+                        // One datagram is one frame, so there is nothing to hold over: a datagram
+                        // that does not decode is a fault of the sender or of the network, and the
+                        // decoder counts it as one.
+                        for frame in self.decoder.push(&buffer[..count]) {
+                            if frame.values.len() != self.read_signals.len() {
+                                continue;
+                            }
+                            self.heard = true;
+                            for (name, value) in self.read_signals.iter().zip(frame.values.iter()) {
+                                self.outputs.insert(name.clone(), f64::from(*value));
+                            }
+                        }
                     }
-                }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    // No data available to read
-                }
-                Err(e) => {
-                    return Err(FrameworkError::IoError(e));
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(FrameworkError::IoError(e)),
                 }
             }
         }
+        self.publish_counters();
         Ok(())
     }
 
     async fn write_io(&mut self) -> Result<(), FrameworkError> {
-        if let Some(value) = self.get_input_value("udp_input") {
-            let data = value.to_be_bytes();
-            match self.socket.as_ref().unwrap().send(&data).await {
+        if self.signals.is_empty() {
+            logln!(
+                "    UDP Task {} writing outputs on {}.",
+                self.name,
+                self.local_addr
+            );
+            return Ok(());
+        }
+        // A solicited link is silent until it hears the peer, and a broadcast link writes every
+        // step: one datagram is one frame, so there is never a frame to finish first.
+        if self.solicited && !self.heard {
+            return Ok(());
+        }
+        let t_us = self.started.elapsed().as_micros() as u32;
+        let Some(bytes) = self.frame_bytes(t_us)? else {
+            return Ok(());
+        };
+        if let (Some(socket), Some(remote)) = (&self.socket, self.remote) {
+            match socket.send_to(&bytes, remote).await {
                 Ok(_) => {
-                    println!("    UDP Task {} sent value: {}", self.name, value);
+                    self.heard = false;
+                    self.tx_frames = self.tx_frames.wrapping_add(1);
+                    logln!(
+                        "    UDP Task {} wrote frame {} ({} bytes).",
+                        self.name,
+                        self.seq.wrapping_sub(1),
+                        bytes.len()
+                    );
                 }
                 Err(e) => {
-                    return Err(FrameworkError::IoError(e));
+                    // One datagram is one frame: a datagram that the socket refused is dropped, not
+                    // half sent, and the counter says so.
+                    self.tx_errors = self.tx_errors.wrapping_add(1);
+                    eprintln!("UDP Task {} cannot send to {}: {e}", self.name, remote);
                 }
             }
         }
@@ -1837,7 +2002,19 @@ pub struct UdpConfig {
     name: String,
     local_addr: String,
     remote_addr: String,
-    // Add other UDP specific configurations here
+    /// The order of the signals in each frame that the task writes (REQ-HIL-LINK). A link without
+    /// signals writes nothing.
+    #[serde(default)]
+    signals: Vec<String>,
+    /// The order of the signals in each frame that the task reads (REQ-HIL-LINK). Empty means that
+    /// the link reads the frames it writes, which is the case of a symmetric link.
+    #[serde(default)]
+    read_signals: Vec<String>,
+    /// True for a link that answers instead of broadcasting: it writes a frame only in a step in
+    /// which it received one (REQ-HIL-SOLICITED). A peer that keeps its own clock and its own
+    /// window needs this, so that the loop of the step does not run ahead of the frames.
+    #[serde(default)]
+    solicited: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1943,11 +2120,16 @@ fn create_serial_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, Fra
 
 fn create_udp_task(config: TaskConfig) -> Result<Box<dyn SimulationTask>, FrameworkError> {
     if let TaskConfig::Udp(cfg) = config {
-        Ok(Box::new(UdpTask::new(
-            cfg.name,
-            cfg.local_addr,
-            cfg.remote_addr,
-        )))
+        Ok(Box::new(
+            UdpTask::with_read_signals(
+                cfg.name,
+                cfg.local_addr,
+                cfg.remote_addr,
+                cfg.signals,
+                cfg.read_signals,
+            )
+            .solicited(cfg.solicited),
+        ))
     } else {
         Err(FrameworkError::ConfigurationError(
             "Invalid config for UDP task".to_string(),
@@ -2746,5 +2928,186 @@ mod serial_write_tests {
         assert_eq!(bytes.len(), length);
         let frame = Frame::decode(&bytes).expect("one whole frame, in one piece");
         assert_eq!(frame.values[0], 1000.4);
+    }
+}
+
+#[cfg(test)]
+mod udp_link_tests {
+    use super::*;
+
+    /// A peer of the link: the other end of the datagrams, on a port of its own.
+    async fn peer() -> tokio::net::UdpSocket {
+        tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("a peer binds a port")
+    }
+
+    /// A link that names both directions, bound to a port of its own.
+    async fn link(peer: &tokio::net::UdpSocket, solicited: bool) -> UdpTask {
+        let remote = peer.local_addr().expect("the peer has an address");
+        let mut task = UdpTask::with_read_signals(
+            "Link".to_string(),
+            "127.0.0.1:0".to_string(),
+            remote.to_string(),
+            vec!["altitude_ft".to_string(), "ias_kt".to_string()],
+            vec!["elevator_deg".to_string(), "throttle".to_string()],
+        )
+        .solicited(solicited);
+        task.initialize_io().await.expect("the link binds");
+        task.inputs.insert("altitude_ft".to_string(), 1_000.4);
+        task.inputs.insert("ias_kt".to_string(), 120.5);
+        task
+    }
+
+    fn somewhere(task: &UdpTask) -> std::net::SocketAddr {
+        task.socket
+            .as_ref()
+            .expect("the link is bound")
+            .local_addr()
+            .expect("the link has an address")
+    }
+
+    /// Reads the steps of the loop until the link is in the state that the test waits for. A step
+    /// of the loop reads once, so a datagram that is still on its way is picked up by the next one
+    /// — which is exactly the behaviour of a link that runs beside a plant, and not a race to hide.
+    async fn read_until(task: &mut UdpTask, done: impl Fn(&UdpTask) -> bool) {
+        for _ in 0..200 {
+            task.read_io().await.expect("the link reads");
+            if done(task) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("the link never reached the expected state");
+    }
+
+    /// One datagram is one whole frame, in both directions: the peer decodes what the plant sent,
+    /// and its answer lands in the outputs of the task.
+    #[tokio::test]
+    async fn a_udp_frame_crosses_both_ways() {
+        let peer = peer().await;
+        let mut task = link(&peer, false).await;
+
+        task.write_io().await.expect("the link writes");
+        assert_eq!(task.tx_frames, 1);
+
+        let mut buffer = [0u8; 256];
+        let (count, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            peer.recv_from(&mut buffer),
+        )
+        .await
+        .expect("the frame arrives")
+        .expect("the peer reads");
+        let frame = Frame::decode(&buffer[..count]).expect("one whole frame, in one piece");
+        assert_eq!(frame.values, vec![1_000.4f32, 120.5f32]);
+
+        let answer = Frame {
+            seq: 41,
+            t_us: 7,
+            kind: KIND_STATE,
+            flags: 0,
+            values: vec![3.5, -1.25],
+        }
+        .encode()
+        .expect("the answer encodes");
+        peer.send_to(&answer, somewhere(&task))
+            .await
+            .expect("the peer answers");
+
+        read_until(&mut task, |task| {
+            task.get_output_value("elevator_deg") == Some(3.5)
+        })
+        .await;
+        assert_eq!(task.get_output_value("throttle"), Some(-1.25));
+        assert_eq!(task.get_output_value("rx_frames"), Some(1.0));
+        assert_eq!(task.get_output_value("rx_errors"), Some(0.0));
+    }
+
+    /// A solicited link is silent until it hears the peer, and answers once per frame it heard:
+    /// the loop of a peer that keeps its own window does not run ahead of the frames.
+    #[tokio::test]
+    async fn a_solicited_link_stays_quiet_until_a_frame_arrives() {
+        let peer = peer().await;
+        let mut task = link(&peer, true).await;
+
+        task.write_io()
+            .await
+            .expect("the silent step is not an error");
+        assert_eq!(task.tx_frames, 0, "nothing was heard, so nothing went out");
+        let mut buffer = [0u8; 256];
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                peer.recv_from(&mut buffer)
+            )
+            .await
+            .is_err(),
+            "the peer heard nothing"
+        );
+
+        let request = Frame {
+            seq: 1,
+            t_us: 0,
+            kind: KIND_STATE,
+            flags: 0,
+            values: vec![2.5, 0.4],
+        }
+        .encode()
+        .expect("the request encodes");
+        peer.send_to(&request, somewhere(&task))
+            .await
+            .expect("the peer asks");
+        read_until(&mut task, |task| task.heard).await;
+
+        task.write_io().await.expect("the link answers");
+        assert_eq!(task.tx_frames, 1);
+
+        task.write_io().await.expect("the second step is silent");
+        assert_eq!(task.tx_frames, 1, "one answer for one request");
+    }
+
+    /// A datagram that does not decode is a fault of the network, and it is counted rather than
+    /// trusted: the outputs keep the last good frame.
+    #[tokio::test]
+    async fn a_corrupt_datagram_is_counted_and_ignored() {
+        let peer = peer().await;
+        let mut task = link(&peer, false).await;
+
+        let good = Frame {
+            seq: 1,
+            t_us: 0,
+            kind: KIND_STATE,
+            flags: 0,
+            values: vec![4.0, 0.25],
+        }
+        .encode()
+        .expect("the frame encodes");
+        let mut bad = good.clone();
+        bad[20] ^= 0xFF;
+
+        peer.send_to(&good, somewhere(&task))
+            .await
+            .expect("the peer sends");
+        peer.send_to(&bad, somewhere(&task))
+            .await
+            .expect("the peer sends");
+
+        read_until(&mut task, |task| {
+            task.get_output_value("rx_frames") == Some(1.0)
+        })
+        .await;
+        for _ in 0..200 {
+            if task.get_output_value("rx_errors").unwrap_or(0.0) >= 1.0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            task.read_io().await.expect("the link reads");
+        }
+        assert_eq!(task.get_output_value("elevator_deg"), Some(4.0));
+        assert!(
+            task.get_output_value("rx_errors").unwrap_or(0.0) >= 1.0,
+            "the bad datagram is counted"
+        );
     }
 }
