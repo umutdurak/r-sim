@@ -62,7 +62,8 @@ baud_rate = 115200
 
 ## UdpTask
 
-Simulates UDP network communication.
+Carries frames over UDP: a whole frame per datagram, with the signals named in the order of the
+frame. Without `signals` it writes nothing, which is a listener.
 
 ```toml
 [[tasks]]
@@ -70,7 +71,15 @@ type = "Udp"
 name = "NetworkComm"
 local_addr = "127.0.0.1:8080"
 remote_addr = "127.0.0.1:8081"
+signals = ["altitude_ft", "vs_fpm"]
+read_signals = ["elevator_deg", "throttle"]
+solicited = false
 ```
+
+`signals` is what the task writes and `read_signals` is what it reads; leave `read_signals` out for
+a link that reads the frames it writes. `solicited = true` writes a frame only in a step that heard
+the peer, which is a link that answers instead of broadcasting. Besides the signals, the task
+publishes the health of the wire as `rx_frames`, `rx_errors`, `age_ms` and `tx_frames`.
 
 **Use for:** Network-based data exchange, distributed system interfaces, remote sensor data.
 
@@ -111,7 +120,7 @@ port = 502
 | Fmu | `name`, `path` | No | Model integration |
 | Gpio | `name`, `pins` | Yes | Digital I/O |
 | Serial | `name`, `port`, `baud_rate` | Yes | Serial comm |
-| Udp | `name`, `local_addr`, `remote_addr` | Yes | Networking |
+| Udp | `name`, `local_addr`, `remote_addr`, `signals`, `read_signals`, `solicited` | Yes | Networking |
 | Analog | `name`, `channels`, `is_input`, `sampling_rate_hz` | Yes | Data acquisition |
 | ModbusTcp | `name`, `ip_address`, `port` | Yes | Industrial |
 

@@ -40,8 +40,10 @@ Review: [Chapter 5](../ch05-io.md)
    name = "NetworkLink"
    local_addr = "127.0.0.1:18080"
    remote_addr = "127.0.0.1:18081"
+   signals = ["value"]
    ```
-2. Run and verify UDP binding
+2. Run and verify that the task binds its port and writes a frame of one signal per step
+   (`tx_frames` in the CSV log), and find out what the task does when no signal is named
 
 ### Part D: Synchronized Multi-I/O (45 min)
 
@@ -57,6 +59,7 @@ Review: [Chapter 5](../ch05-io.md)
    name = "UDP_Link"
    local_addr = "127.0.0.1:19090"
    remote_addr = "127.0.0.1:19091"
+   signals = ["value"]
 
    [[tasks]]
    type = "Analog"

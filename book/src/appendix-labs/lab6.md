@@ -53,12 +53,14 @@ Design the TOML configuration file. Consider:
    name = "DisplayModule"
    port = "/dev/ttyUSB0"
    baud_rate = 9600
+   signals = ["custom_output"]
 
    [[tasks]]
    type = "Udp"
    name = "NetworkLogger"
    local_addr = "127.0.0.1:18080"
    remote_addr = "127.0.0.1:18081"
+   signals = ["custom_output"]
 
    [[dependencies]]
    from = "TemperatureSensor"

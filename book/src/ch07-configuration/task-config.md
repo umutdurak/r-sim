@@ -51,9 +51,17 @@ read_signals = ["elevator_deg", "throttle"]
 [[tasks]]
 type = "Udp"
 name = "Network"
-local_addr = "127.0.0.1:8080"
-remote_addr = "127.0.0.1:8081"
+local_addr = "0.0.0.0:49011"
+remote_addr = "127.0.0.1:49010"
+signals = ["altitude_ft", "vs_fpm", "pitch_deg", "ias_kt"]
+read_signals = ["elevator_deg", "throttle", "mode"]
+solicited = false
 ```
+
+`signals` and `read_signals` are the order of the signals in the frame that the task writes and
+reads; see [UDP Networking](../ch05-io/udp.md). The socket is not `connect()`ed, so a peer behind a
+published port can answer from the address that it sees, and the frame is the frame of the serial
+link: one datagram is one frame.
 
 ### Analog
 ```toml
